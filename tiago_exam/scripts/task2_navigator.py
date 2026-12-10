@@ -948,7 +948,7 @@ class ArucoNavigator(Node):
                 'qz': float(pose.pose.orientation.z),
                 'qw': float(pose.pose.orientation.w),
             }
-        path = os.path.expanduser('/home/osama/tiago_ws/found_markers.yaml')
+        path = os.path.expanduser('~/tiago_ws/found_markers.yaml')
         with open(path, 'w') as f:
             yaml.dump(data, f, default_flow_style=False)
         self.get_logger().info(f'Saved: {path}')
