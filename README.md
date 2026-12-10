@@ -48,15 +48,18 @@ teleoperation and no map coordinates written into the source.
 ### Task 1 — Map generation
 
 Frontier-based autonomous exploration builds a complete occupancy grid of the scenario.
-`explore_lite` drives Nav2 across the SLAM Toolbox map until no frontier remains, then the
-map is saved automatically. The arm is folded first so it does not intrude into the base
-laser's field of view and corrupt the map.
+`explore_lite` drives Nav2 across the SLAM Toolbox map until no frontier remains. The arm
+is folded first so it does not intrude into the base laser's field of view and corrupt the
+map.
 
-Exploration is not stopped by a timer — it halts because every reachable frontier has
-been traversed, which is the strongest completeness claim the algorithm can make.
+The map itself is saved by `map_saver_cli` on a fixed timer at t = 475 s, not on an
+"exploration finished" signal. In the `group26` world exploration ends well inside that
+window; a larger world would need the timer raised (see
+[Known limitations](docs/ARCHITECTURE.md#7-known-limitations)).
 
-**Output:** [`maps/map.pgm`](maps/map.pgm) + [`maps/map.yaml`](maps/map.yaml) —
-194 × 224 cells at 5 cm/cell.
+**Output:** `~/tiago_ws/map.pgm` + `~/tiago_ws/map.yaml`. The map from the recorded run is
+[`maps/map.pgm`](maps/map.pgm) + [`maps/map.yaml`](maps/map.yaml): 194 × 224 cells at
+5 cm/cell.
 
 ### Task 2 — Localization and station discovery
 
@@ -69,7 +72,8 @@ localization before it can do anything else. It then searches the environment fo
 INIT → LOCALIZE → DISCOVER_PICK → GOTO_PICK → DISCOVER_PLACE → GOTO_PLACE → DONE
 ```
 
-**Output:** [`maps/found_markers.yaml`](maps/found_markers.yaml) — the discovered station poses.
+**Output:** `~/tiago_ws/found_markers.yaml`, the discovered station poses. The poses from
+the recorded run are in [`maps/found_markers.yaml`](maps/found_markers.yaml).
 
 ### Task 3 — Pick and place
 
@@ -139,8 +143,8 @@ Full gallery, per-task evidence and the requirement checklist:
 │   │   ├── task3_pick_place.py             Pick-and-place state machine
 │   │   └── tuck_arm.py                     Arm folding helper
 │   ├── config/
-│   │   ├── aruco_params_26.yaml            Pick-station detector parameters
-│   │   ├── aruco_params_238.yaml           Place-station detector parameters
+│   │   ├── aruco_params_26.yaml            Reference detector parameters (unused:
+│   │   ├── aruco_params_238.yaml             the launch files set them inline)
 │   │   └── tiago.rviz  ·  wbc.rviz         RViz configurations
 │   ├── CMakeLists.txt
 │   └── package.xml
@@ -196,12 +200,29 @@ colcon build --symlink-install
 source install/setup.bash
 ```
 
-### Map
+### Map and station poses
 
-The Task 2 and Task 3 launch files read the map from `~/tiago_ws/my_map`:
+The tasks pass their artefacts through `~/tiago_ws`:
+
+| File | Written by | Read by |
+| --- | --- | --- |
+| `~/tiago_ws/map.pgm` + `map.yaml` | Task 1 | — (copy into `my_map/`, below) |
+| `~/tiago_ws/my_map/map.yaml` | you | Tasks 2 and 3 (Nav2 map) |
+| `~/tiago_ws/found_markers.yaml` | Task 2 | Task 3 |
+
+To use the map and station poses recorded in this repository:
 
 ```bash
 cp -r ~/tiago_ws/src/tiago-autonomous-pick-and-place/maps ~/tiago_ws/my_map
+# Only to run Task 3 without running Task 2 first:
+cp ~/tiago_ws/src/tiago-autonomous-pick-and-place/maps/found_markers.yaml ~/tiago_ws/
+```
+
+To use the map your own Task 1 run saved instead:
+
+```bash
+mkdir -p ~/tiago_ws/my_map
+cp ~/tiago_ws/map.pgm ~/tiago_ws/map.yaml ~/tiago_ws/my_map/
 ```
 
 > **World file.** `group26.world` is issued per group by the course instructor and is not
@@ -283,7 +304,8 @@ open.
 **Standard ROS mechanisms only.** Publishers/subscribers, action clients
 (`NavigateToPose`, `FollowJointTrajectory`) and service clients (`AttachLink`,
 `DetachLink`, `/reinitialize_global_localization`) throughout — no ROS topics or services
-driven through shell subprocesses inside a node.
+driven through shell subprocesses inside a node. (The optional Task 2 test teleport calls
+Gazebo's `gz model` command, which is not a ROS interface.)
 
 ---
 
