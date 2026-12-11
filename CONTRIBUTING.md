@@ -39,8 +39,9 @@ ros2 launch tiago_exam task2_navigation.launch.py   # Task 2: localization and s
 ros2 launch tiago_exam task3_pick_place.launch.py   # Task 3: pick and place
 ```
 
-Tasks 2 and 3 read the map and the station poses from `~/tiago_ws`; see
-[Map and station poses](README.md#map-and-station-poses).
+Tasks 2 and 3 load the map from `~/tiago_ws`. Task 2 writes the station poses it
+discovers to `~/tiago_ws/found_markers.yaml`, and Task 3 reads them from there;
+see [Map and station poses](README.md#map-and-station-poses).
 
 ## Checks
 
