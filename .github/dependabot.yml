@@ -1,0 +1,13 @@
+# A finished course project: its dependency versions stay as they are, so the
+# results remain reproducible. Only the GitHub Actions that CI uses are
+# updated, once a month in one PR. Security updates still arrive as soon
+# as an advisory is published; they are switched on in the repository settings.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
