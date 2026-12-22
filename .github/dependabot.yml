@@ -1,7 +1,6 @@
-# A finished course project: Dependabot leaves its own dependencies alone, so
-# the code stays as it was submitted. Only the GitHub Actions that CI uses are
-# updated, monthly in one PR. Security updates are separate (repository
-# settings): Dependabot opens one whenever an advisory has a fixed version.
+# A finished course project with no dependency file that Dependabot reads: the
+# ROS packages in tiago_exam/package.xml come from rosdep. Only the GitHub Actions
+# that CI uses are updated, monthly in one PR.
 version: 2
 updates:
   - package-ecosystem: github-actions
