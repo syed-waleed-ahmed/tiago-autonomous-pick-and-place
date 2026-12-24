@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>tiago_exam</name>
-  <version>1.0.0</version>
+  <version>1.0.2</version>
   <description>
     Autonomous Mobile Robotics exam project (Group 26, University of Bologna):
     SLAM mapping, ArUco-based autonomous navigation, and pick and place with
