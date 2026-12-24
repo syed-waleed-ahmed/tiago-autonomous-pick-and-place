@@ -300,8 +300,9 @@ Tighter than the station gates, because the arm commits to the result:
 | Within radius | 0.05 m |
 | Search timeout | 20 s |
 
-During `DISCOVER_CUBE` the base sweeps at ±0.35 rad/s with the head pitched to −0.55 rad
-until the target marker is seen consistently. The marker callback **ignores every ID
+During `DISCOVER_CUBE` the base turns on the spot at 0.35 rad/s, in one direction, with the
+head pitched to −0.55 rad until the target marker is seen consistently. In the 20 s of the
+search that is about 400°, a little more than a full circle. The marker callback **ignores every ID
 except the current target**, so the prescribed order (63 before 582) is enforced by
 construction rather than by hand-sequencing: `CUBE_SEQUENCE = [63, 582]` is iterated, and
 after `PLACE` the index advances and the machine re-enters `GOTO_PICK` rather than

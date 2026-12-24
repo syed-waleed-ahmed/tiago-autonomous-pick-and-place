@@ -645,26 +645,17 @@ class TaskThreePickPlace(Node):
         if not self._tilt_head(self.HEAD_PITCH_CUBE, 'cube'):
             self.get_logger().warn('Could not tilt head for cube search')
 
+        # Turn on the spot in one direction: within the timeout that is a little more
+        # than a full circle, so the cube passes the camera wherever it is.
         start = time.time()
-        sweep_direction = 1
-        last_switch_time = start
-        detection_attempts = 0
-        
         while time.time() - start < self.CUBE_SEARCH_TIMEOUT:
             if self.cube_pose_base is not None:
                 self._stop()
                 self.get_logger().info(f'✓ Target cube {target_id} detected at: {self.cube_pose_base}')
                 return True
             
-            elapsed = time.time() - start
-            if elapsed - last_switch_time > 2.0:
-                sweep_direction *= -1
-                last_switch_time = elapsed
-                detection_attempts += 1
-                self.get_logger().info(f'Sweeping {"RIGHT" if sweep_direction > 0 else "LEFT"} for cube {target_id} (Attempt {detection_attempts})...')
-            
             t = Twist()
-            t.angular.z = 0.35 * sweep_direction
+            t.angular.z = 0.35
             self.cmd_vel_pub.publish(t)
             time.sleep(0.1)
 
