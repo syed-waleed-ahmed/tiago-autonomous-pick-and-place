@@ -1,17 +1,10 @@
-# Summary
+## What and why
 
-<!-- What does this change do, and why? -->
+<!-- What does this change, and what problem does it solve? Link the issue, for example "Fixes #123". -->
 
-## Related issues
+## How it was tested
 
-<!-- e.g. Closes #123 -->
-
-## Type of change
-
-- [ ] Bug fix
-- [ ] Improvement to a task node or launch file
-- [ ] Documentation
-- [ ] CI
+<!-- Which tasks you ran in simulation, in which world, and how each one ended. -->
 
 ## Checklist
 

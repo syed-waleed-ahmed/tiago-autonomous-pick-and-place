@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+type: software
+title: "TIAGo: autonomous mapping, navigation and pick and place"
+abstract: >-
+  A PAL Robotics TIAGo robot in Gazebo that maps an unknown environment, localizes
+  itself from an unknown start pose, finds the pick and place stations by ArUco markers
+  and moves two cubes between them. Final project of the course Autonomous and Mobile
+  Robotics, University of Bologna.
+authors:
+  - given-names: Syed Waleed
+    family-names: Ahmed
+  - given-names: Habiba
+    family-names: Rehman
+  - given-names: Osama
+    family-names: Khan
+license: Apache-2.0
+repository-code: "https://github.com/syed-waleed-ahmed/tiago-autonomous-pick-and-place"
+keywords:
+  - robotics
+  - ROS 2
+  - SLAM
+  - autonomous navigation
+  - pick and place

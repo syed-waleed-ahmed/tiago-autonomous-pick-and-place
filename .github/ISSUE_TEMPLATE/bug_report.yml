@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a build failure, or a task that doesn't behave as the README describes.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report a vulnerability privately, as [SECURITY.md](https://github.com/syed-waleed-ahmed/tiago-autonomous-pick-and-place/blob/main/SECURITY.md) describes, not here.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - "Workspace setup or colcon build"
+        - "Task 1: mapping"
+        - "Task 2: localization and station discovery"
+        - "Task 3: pick and place"
+        - "Documentation"
+        - "CI"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: |
+        What you expected and what the robot did. Name the state in which the task stopped, for example
+        `LOCALIZE`, `DISCOVER_PICK` or `GRASP`. A screenshot of Gazebo or RViz helps.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: |
+        The commands, for example `ros2 launch tiago_exam task2_navigation.launch.py`. If a launch fails at
+        once after an earlier run, look for a leftover `gzserver` first ("If Gazebo will not restart" in the README).
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Error output
+      description: |
+        The terminal output of the node that failed.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Version and environment
+      description: |
+        Operating system, ROS 2 distribution, Gazebo version, the world, and whether the map and the
+        station poses are the recorded ones or from your own runs.
+    validations:
+      required: true
