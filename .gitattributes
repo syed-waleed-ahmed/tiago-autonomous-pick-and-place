@@ -1,6 +1,8 @@
-# Keep LF endings — this code runs on Linux/ROS 2 and CRLF breaks `#!` shebangs.
+# Text files have LF in the repository and on every platform.
+# The scripts run on Linux, where CRLF breaks the `#!` line.
 * text=auto eol=lf
 
+# Never converted or shown as text.
+*.pdf binary
 *.pgm binary
 *.png binary
-*.pdf binary

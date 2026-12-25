@@ -351,6 +351,7 @@ Gazebo's `gz model` command, which is not a ROS interface.)
 | [`docs/LESSONS.md`](docs/LESSONS.md) | What went wrong during development and what we changed in response |
 | [`NOTICE`](NOTICE) | Which files are original work and which come from PAL Robotics or the course |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, run and check a change, and what fits this project |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed in each release |
 | [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Expected behaviour and how to report a problem |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability privately |
 

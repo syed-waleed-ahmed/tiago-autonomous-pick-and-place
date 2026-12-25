@@ -1,7 +1,10 @@
-# Security Policy
+# Security policy
 
-This project runs in Gazebo simulation on ROS 2 Humble. Only the latest version on
-`main` is supported.
+This project runs in Gazebo simulation on ROS 2 Humble.
+
+## Supported versions
+
+Only the latest version on `main` gets fixes.
 
 ## Reporting a vulnerability
 
