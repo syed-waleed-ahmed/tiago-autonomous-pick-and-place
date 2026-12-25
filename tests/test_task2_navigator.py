@@ -39,9 +39,10 @@ def test_the_search_goes_on_when_the_place_marker_is_seen_first(navigator):
     seen_at = navigator.now
     run(navigator, 300)
     assert navigator.state == 'DISCOVER_PICK'
-    goals = navigator.action_clients['navigate_to_pose'].goal_times
-    assert any(time > seen_at for time in goals)
-    assert navigator.velocity_command_times[-1] > seen_at + 200
+    goals = navigator.action_clients['navigate_to_pose'].goals
+    assert any(time > seen_at for time, _ in goals)
+    last_command_time, _ = navigator.velocity_commands[-1]
+    assert last_command_time > seen_at + 200
 
 
 def test_a_place_marker_seen_first_is_not_searched_for_again(navigator):

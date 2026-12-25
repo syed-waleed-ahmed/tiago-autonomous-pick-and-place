@@ -1,8 +1,8 @@
 """Small stand-ins for the ROS packages that the task nodes import.
 
-They let a test run a node's own callbacks without ROS or Gazebo. The clock is
-simulated, every action server accepts its goal and succeeds at once, and the
-transform from the robot to the map is the identity.
+They let a test run a node's own code without ROS or Gazebo. The clock is simulated,
+every action server and service answers at once, with success unless a test says
+otherwise, and the transform from the robot to the map is the identity.
 """
 
 import importlib.util
@@ -44,9 +44,29 @@ class Time:
         return self.nanoseconds
 
 
+class SimulatedTime:
+    """In place of the module ``time``: a sleep only moves the node's clock on."""
+
+    def __init__(self, node, while_asleep=lambda: None):
+        self._node = node
+        self._while_asleep = while_asleep
+
+    def time(self):
+        return self._node.now
+
+    def sleep(self, seconds):
+        self._node.now += seconds
+        self._while_asleep()
+
+
 class Future:
+    """A future that is done from the start."""
+
     def __init__(self, value):
         self._value = value
+
+    def done(self):
+        return True
 
     def result(self):
         return self._value
@@ -56,8 +76,11 @@ class Future:
 
 
 class ActionClient:
-    def __init__(self, node, action_type, name):
-        self.goal_times = []
+    """Keeps every goal with the time it was sent, as ``(time, goal)``."""
+
+    def __init__(self, node, action_type, name, **options):
+        self.goals = []
+        self.error_code = 0
         self._node = node
         node.action_clients[name] = self
 
@@ -65,32 +88,46 @@ class ActionClient:
         return True
 
     def send_goal_async(self, goal):
-        self.goal_times.append(self._node.now)
-        succeeded = Future(types.SimpleNamespace(status=4))
-        return Future(types.SimpleNamespace(
-            accepted=True, get_result_async=lambda: succeeded))
+        self.goals.append((self._node.now, goal))
+        ended = Future(types.SimpleNamespace(
+            status=4, result=types.SimpleNamespace(error_code=self.error_code)))
+        return Future(types.SimpleNamespace(accepted=True, get_result_async=lambda: ended))
+
+
+class ServiceClient:
+    def __init__(self, node, name):
+        self.response = Message(success=True)
+        self._node = node
+        self._name = name
+
+    def wait_for_service(self, timeout_sec=None):
+        return True
+
+    def call_async(self, request):
+        self._node.service_calls.append((self._name, request))
+        return Future(self.response)
 
 
 class Node:
-    """Its time is ``now``, in seconds; a test moves it on."""
+    """Keeps what the node sends and logs. Its time is ``now``, in seconds."""
 
     def __init__(self, name):
         self.now = 0.0
         self.action_clients = {}
-        self.velocity_command_times = []
+        self.service_calls = []
+        self.velocity_commands = []
+        self.log = []
         self._parameters = {}
 
     def create_publisher(self, message_type, topic, qos):
         return types.SimpleNamespace(
-            publish=lambda message: self.velocity_command_times.append(self.now))
+            publish=lambda message: self.velocity_commands.append((self.now, message)))
 
-    def create_subscription(self, *args):
+    def create_subscription(self, *args, **options):
         pass
 
-    def create_client(self, *args):
-        return types.SimpleNamespace(
-            wait_for_service=lambda timeout_sec: True,
-            call_async=lambda request: None)
+    def create_client(self, service_type, name, **options):
+        return ServiceClient(self, name)
 
     def create_timer(self, period, callback):
         return types.SimpleNamespace(cancel=lambda: None)
@@ -105,9 +142,9 @@ class Node:
         return types.SimpleNamespace(now=lambda: Time(int(self.now * 1e9)))
 
     def get_logger(self):
-        def ignore(text, **options):
-            pass
-        return types.SimpleNamespace(info=ignore, warn=ignore, error=ignore)
+        def record(text, **options):
+            self.log.append(text)
+        return types.SimpleNamespace(info=record, warn=record, error=record)
 
 
 class Vector:
@@ -169,12 +206,16 @@ def _install(name, **content):
 def load_script(name):
     """The module ``tiago_exam/scripts/<name>.py``, imported with the stand-ins."""
     action = types.SimpleNamespace(Goal=Message)
+    service = types.SimpleNamespace(Request=Message)
     identity = Message(transform=Message(translation=Message(), rotation=Message(w=1.0)))
 
-    rclpy = _install('rclpy', spin_until_future_complete=lambda *args, **options: None)
+    rclpy = _install('rclpy', ok=lambda: True,
+                     spin_until_future_complete=lambda *args, **options: None)
     rclpy.time = _install('rclpy.time', Time=Time)
     _install('rclpy.action', ActionClient=ActionClient)
+    _install('rclpy.callback_groups', ReentrantCallbackGroup=Message)
     _install('rclpy.duration', Duration=lambda seconds: seconds)
+    _install('rclpy.executors', MultiThreadedExecutor=Message)
     _install('rclpy.node', Node=Node)
     _install('rclpy.qos', QoSProfile=Message, QoSDurabilityPolicy=Message(),
              QoSReliabilityPolicy=Message())
@@ -186,10 +227,11 @@ def load_script(name):
         'control_msgs.action': {'FollowJointTrajectory': action},
         'geometry_msgs.msg': {'PoseStamped': Message, 'PoseWithCovarianceStamped': Message,
                               'Twist': Message},
+        'linkattacher_msgs.srv': {'AttachLink': service, 'DetachLink': service},
         'nav2_msgs.action': {'NavigateToPose': action},
         'nav_msgs.msg': {'OccupancyGrid': Message},
         'sensor_msgs.msg': {'LaserScan': Message},
-        'std_srvs.srv': {'Empty': types.SimpleNamespace(Request=Message)},
+        'std_srvs.srv': {'Empty': service},
         'trajectory_msgs.msg': {'JointTrajectory': Trajectory, 'JointTrajectoryPoint': Message},
     }.items():
         _install(module.split('.')[0])
