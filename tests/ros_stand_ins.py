@@ -94,6 +94,32 @@ class ActionClient:
         return Future(types.SimpleNamespace(accepted=True, get_result_async=lambda: ended))
 
 
+class Executor:
+    def __init__(self, num_threads):
+        pass
+
+    def add_node(self, node):
+        pass
+
+    def spin(self):
+        pass
+
+
+class Context:
+    """The state behind ``rclpy.ok()``. As in rclpy, a second shutdown is an error."""
+
+    def __init__(self):
+        self.is_up = True
+
+    def shutdown(self):
+        if not self.is_up:
+            raise RuntimeError('rcl_shutdown already called on the given context')
+        self.is_up = False
+
+    def try_shutdown(self):
+        self.is_up = False
+
+
 class ServiceClient:
     def __init__(self, node, name):
         self.response = Message(success=True)
@@ -130,6 +156,9 @@ class Node:
     def create_client(self, service_type, name, **options):
         self.service_clients[name] = ServiceClient(self, name)
         return self.service_clients[name]
+
+    def destroy_node(self):
+        pass
 
     def create_timer(self, period, callback):
         return types.SimpleNamespace(cancel=lambda: None)
@@ -211,13 +240,15 @@ def load_script(name):
     service = types.SimpleNamespace(Request=Message)
     identity = Message(transform=Message(translation=Message(), rotation=Message(w=1.0)))
 
-    rclpy = _install('rclpy', ok=lambda: True,
+    context = Context()
+    rclpy = _install('rclpy', init=lambda: None, ok=lambda: context.is_up,
+                     shutdown=context.shutdown, try_shutdown=context.try_shutdown,
                      spin_until_future_complete=lambda *args, **options: None)
     rclpy.time = _install('rclpy.time', Time=Time)
     _install('rclpy.action', ActionClient=ActionClient)
     _install('rclpy.callback_groups', ReentrantCallbackGroup=Message)
     _install('rclpy.duration', Duration=lambda seconds: seconds)
-    _install('rclpy.executors', MultiThreadedExecutor=Message)
+    _install('rclpy.executors', MultiThreadedExecutor=Executor)
     _install('rclpy.node', Node=Node)
     _install('rclpy.qos', QoSProfile=Message, QoSDurabilityPolicy=Message(),
              QoSReliabilityPolicy=Message())

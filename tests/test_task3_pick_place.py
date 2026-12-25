@@ -11,14 +11,18 @@ PICK_STATION, PLACE_STATION = (1.23, -1.96), (1.29, -7.16)
 
 
 @pytest.fixture
-def robot(tmp_path, monkeypatch):
+def script():
+    return load_script('task3_pick_place')
+
+
+@pytest.fixture
+def robot(script, tmp_path, monkeypatch):
     """The node with the recorded station poses, AMCL converged and both cubes in view."""
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
     (tmp_path / 'tiago_ws').mkdir()
     shutil.copy(RECORDED_STATIONS, tmp_path / 'tiago_ws')
 
-    script = load_script('task3_pick_place')
     node = script.TaskThreePickPlace()
     node.cubes_in_view = [582, 63]
     script.time = SimulatedTime(node, while_asleep=lambda: see_cubes(node))
@@ -65,3 +69,13 @@ def test_a_link_that_gazebo_refuses_is_not_reported_as_attached(robot):
     robot.run()
     assert 'Cube 63 attached.' not in robot.log
     assert any('Failed to find model' in line for line in robot.log)
+
+
+@pytest.mark.usefixtures('robot')  # for the simulated clock
+def test_ctrl_c_ends_the_node_without_an_error(script, monkeypatch):
+    def interrupted_run(node):
+        script.rclpy.shutdown()  # rclpy's own signal handler comes first
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(script.TaskThreePickPlace, 'run', interrupted_run)
+    script.main()
