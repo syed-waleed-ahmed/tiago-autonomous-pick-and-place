@@ -156,8 +156,9 @@ Full gallery, per-task evidence and the requirement checklist:
 │   ├── RESULTS.md                          Full results gallery and requirement checklist
 │   ├── LESSONS.md                          Challenges encountered and how they were solved
 │   └── images/                             Screenshots from recorded runs
+├── tests/                                Task 2 search and package manifest, run without ROS
 ├── NOTICE                                  Third-party attribution
-└── .github/workflows/ci.yml                Syntax and manifest checks
+└── .github/workflows/ci.yml                Syntax, manifest and map checks, tests
 ```
 
 > Only code written for this project is versioned here. The course TIAGo workspace and
@@ -189,6 +190,43 @@ git clone https://github.com/IFRA-Cranfield/IFRA_LinkAttacher.git # grasping, Ta
 # This project
 git clone https://github.com/syed-waleed-ahmed/tiago-autonomous-pick-and-place.git
 ln -s ~/tiago_ws/src/tiago-autonomous-pick-and-place/tiago_exam ~/tiago_ws/src/tiago_exam
+```
+
+### World package
+
+All three tasks start Gazebo through the package `tiago_exam_worlds`. The course issues it
+with each group's world, so it is neither in this repository nor in the public workspace,
+and without it every task stops with `package 'tiago_exam_worlds' not found`. If you do not
+have it, make one from the public `pal_gazebo_worlds`, whose launch file always starts the
+`eut_kitchen` world, and add a world of your own:
+
+```bash
+cd ~/tiago_ws/src
+cp -r pal_gazebo_worlds tiago_exam_worlds
+mv tiago_exam_worlds/launch/pal_gazebo.launch.py \
+   tiago_exam_worlds/launch/pal_gazebo_exam.launch.py
+sed -i 's/pal_gazebo_worlds/tiago_exam_worlds/g' \
+  tiago_exam_worlds/{CMakeLists.txt,package.xml,launch/pal_gazebo_exam.launch.py}
+sed -i "s/world_name = 'eut_kitchen'.*/world_name = LaunchConfiguration('world_name').perform(context)/" \
+  tiago_exam_worlds/launch/pal_gazebo_exam.launch.py
+
+cp /path/to/your.world tiago_exam_worlds/worlds/group26.world
+```
+
+The task launch files ask for the world `group26`. For a file with another name, change
+`world_name:=group26` in them. Tasks 2 and 3 need a world with the station markers 26 and
+238, and Task 3 also the cubes 63 and 582.
+
+### Nav2 map path
+
+The public workspace loads the Nav2 map from a folder of its author's computer and ignores
+the `map_path` that Tasks 2 and 3 pass. Point it to `~/tiago_ws/my_map`:
+
+```bash
+cd ~/tiago_ws/src
+sed -i -e 's|"/home/lar/.*/pmb2_maps"|os.path.expanduser("~/tiago_ws/my_map")|' \
+  -e '/"configurations",/d' -e '/"eut_kitchen",/d' \
+  pal_navigation_cfg_public/pal_navigation_cfg_bringup/launch/nav_bringup.launch.py
 ```
 
 ### Build
@@ -224,11 +262,6 @@ To use the map your own Task 1 run saved instead:
 mkdir -p ~/tiago_ws/my_map
 cp ~/tiago_ws/map.pgm ~/tiago_ws/map.yaml ~/tiago_ws/my_map/
 ```
-
-> **World file.** `group26.world` is issued per group by the course instructor and is not
-> redistributed here. Either drop your own world into `pal_gazebo_worlds/worlds/`, or
-> change `world_name:=group26` to `world_name:=example` in the launch files to use the
-> public debug environment.
 
 ---
 
