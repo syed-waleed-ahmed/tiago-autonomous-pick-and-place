@@ -14,6 +14,7 @@ Task 3 says when it did not finish, and both nodes are easier to read. The robot
 - Task 3 reported a cube as attached or detached whenever the Link Attacher answered. It now reads the answer, and logs the reason if the plugin refused.
 - `Ctrl-C` in Task 3 ended with an error message, because ROS was shut down twice.
 - Task 2 logged that the head turns by 45° and 90° at a viewpoint. It turns by 23° and 46°.
+- The scripts are executable. With `colcon build --symlink-install`, as the README builds, ROS did not find the nodes of a fresh clone.
 - `package.xml` declares `action_msgs` and the four description packages of the robot that the simulation looks up.
 - `docs/ARCHITECTURE.md` and `docs/RESULTS.md` match the code and the recorded log: among others the pose in front of a station, the reaction to obstacles, the failures of Task 3 and the times in the table of covariances. Two limitations are new: Task 3 times its turns with the clock of the computer, and it does not check the grasp.
 

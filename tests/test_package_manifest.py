@@ -1,6 +1,7 @@
-"""Every ROS package that the launch files and nodes use is declared in package.xml."""
+"""package.xml declares every ROS package in use, and ROS can start the installed scripts."""
 
 import ast
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -44,3 +45,12 @@ def test_the_manifest_declares_every_package_in_use():
         if used - declared:
             undeclared[path.name] = sorted(used - declared)
     assert undeclared == {}
+
+
+def test_the_scripts_are_executable():
+    # 'colcon build --symlink-install' links to these files, and ROS only starts a node whose
+    # file is executable. Git knows the mode on every system, Windows does not.
+    listing = subprocess.run(['git', 'ls-files', '--stage', 'scripts'], cwd=PACKAGE,
+                             capture_output=True, text=True, check=True).stdout.splitlines()
+    assert listing
+    assert [line for line in listing if not line.startswith('100755')] == []
