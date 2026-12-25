@@ -153,7 +153,6 @@ class ArucoNavigator(Node):
         # Scanning state: 0=idle/patrol, 1=scanning_left, 2=scanning_right
         self._scan_phase = 0
         self._scan_start_time = None
-        self._marker_found = False
 
         self.cmd_vel_pub = self.create_publisher(
             Twist, '/mobile_base_controller/cmd_vel_unstamped', 10)
@@ -338,7 +337,6 @@ class ArucoNavigator(Node):
                 self.marker_frames[m.id] = f_in_map
                 self.approach_poses[m.id] = self._compute_approach(
                     f_in_map, viewer_xy=self._last_amcl_xy)
-                self._marker_found = True
                 self.get_logger().info(
                     f'Locked marker {m.id} at ({mx:.2f},{my:.2f})')
 
@@ -497,7 +495,6 @@ class ArucoNavigator(Node):
                 self.get_logger().info('State: DISCOVER_PICK -> GOTO_PICK')
                 self.get_logger().info('==================================================')
                 self._scan_phase = 0
-                self._marker_found = False
             else:
                 self._discover_step()
 
@@ -517,7 +514,6 @@ class ArucoNavigator(Node):
                 self.get_logger().info('State: DISCOVER_PLACE -> GOTO_PLACE')
                 self.get_logger().info('==================================================')
                 self._scan_phase = 0
-                self._marker_found = False
             else:
                 self._discover_step()
 
@@ -546,10 +542,6 @@ class ArucoNavigator(Node):
         self.get_logger().info('==================================================')
 
     def _discover_step(self):
-        # If marker is already found, stop scanning and go to GOTO
-        if self._marker_found:
-            return
-
         if self._scan_phase == 0:
             # Normal patrol: spin, then stop at a waypoint
             if self._elapsed() < self.DISCOVER_SPIN:
