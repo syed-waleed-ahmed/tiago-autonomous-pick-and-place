@@ -1,68 +1,63 @@
 # Architecture
 
-Technical design of the three task pipelines. See [`RESULTS.md`](RESULTS.md) for the
-recorded outcomes.
+How the three tasks are built. [`RESULTS.md`](RESULTS.md) shows how they ran.
 
----
+- [Design principles](#design-principles)
+- [System overview](#system-overview)
+- [Task 1: map generation](#task-1-map-generation)
+- [Task 2: localization and station discovery](#task-2-localization-and-station-discovery)
+- [Task 3: pick and place](#task-3-pick-and-place)
+- [ROS interfaces](#ros-interfaces)
+- [Known limitations](#known-limitations)
 
-## 1. Design principles
+## Design principles
 
-The assignment sets three hard constraints that shaped every decision:
-
-| Requirement | How it is satisfied |
+| Principle | What follows from it |
 |---|---|
-| *"3 launch files to launch each of the 3 tasks"* | Each task is one self-contained launch file that brings up simulation, navigation, perception and the task node. |
-| *"Use ROS functionalities as they are intended… no calling ROS topics or services as subprocesses within another node"* | All node-internal communication uses publishers/subscribers, action clients and service clients. `ExecuteProcess` appears only in launch files, where it is the intended mechanism. |
-| *"The use of hardcoded positions for pick and place will be negatively evaluated"* | No map coordinate appears in the source. Both station poses and the grasp pose are derived at runtime from ArUco detections through the TF tree. The release motion at the place station is the one open-loop exception — see [§5.3](#53-manipulation-sequence) and [§7](#7-known-limitations). |
+| One launch file per task | A single command starts the simulation, the navigation, the perception and the node of the task. |
+| ROS as it is meant to be used | The nodes talk through topics, actions and services, and never call them through a shell command. Processes are started by launch files only. |
+| No hardcoded stations or cubes | The station poses and the grasp come from ArUco detections at run time. Only the release at the place station is a fixed sequence, see [Manipulation](#manipulation). |
+| No knowledge of the world | Viewpoints for the search are drawn from the live map, so the search is not tied to one world. |
 
-A fourth, self-imposed principle: **the nodes must not assume the `group26` world.**
-Patrol viewpoints are sampled from the live occupancy grid, and station poses come from
-marker normals — so the same code runs in any of the course worlds.
+## System overview
 
----
+### The chain of results
 
-## 2. System overview
-
-### The artefact chain
-
-The three tasks are not independent demos — each one persists a file the next consumes,
-which is why they must be run in order:
+Each task saves a file that the next one reads, so they run in order:
 
 ```mermaid
 graph LR
-    T1["Task 1<br/>autonomous mapping"] -->|"map.pgm + map.yaml<br/>194 × 224 @ 0.05 m/cell"| T2["Task 2<br/>localize + discover stations"]
-    T2 -->|"found_markers.yaml<br/>marker 26 and 238 poses"| T3["Task 3<br/>pick and place"]
-    T1 -.->|"same map, loaded by AMCL"| T3
+    T1["Task 1<br/>autonomous mapping"] -->|"map.pgm, map.yaml<br/>194 × 224 cells of 5 cm"| T2["Task 2<br/>localize, find the stations"]
+    T2 -->|"found_markers.yaml<br/>a pose for each station"| T3["Task 3<br/>pick and place"]
+    T1 -.->|"the same map, loaded by Nav2"| T3
 ```
 
-`task3_pick_place.py` reads `~/tiago_ws/found_markers.yaml` during `INIT` and converts
-each entry into a PyKDL frame in `station_frames` — that is how it reaches both surfaces
-without ever detecting the 25 cm station markers itself. If the file is missing the node
-cannot reach the stations, so Task 2 must have completed successfully first.
+`task3_pick_place.py` reads `~/tiago_ws/found_markers.yaml` in the state `INIT` and drives to
+the poses in it, so it never has to detect the station markers itself. Without the file it
+stops there.
 
-### Node and data flow
+### Nodes and data flow
 
 ```mermaid
 graph TD
     subgraph SIM["Gazebo simulation"]
-        GZ["gzserver<br/>world: group26"]
-        TIAGO["TIAGo<br/>base + 7-DoF arm + gripper"]
+        TIAGO["TIAGo<br/>base, 7-DoF arm, gripper"]
         LA["IFRA Link Attacher plugin"]
     end
 
     subgraph PERC["Perception"]
-        AR1["aruco_ros marker_publisher<br/>marker_size 0.25<br/>→ /aruco_station/markers"]
-        AR2["aruco_ros marker_publisher_cubes<br/>marker_size 0.07<br/>→ /aruco_cubes/markers"]
+        AR1["aruco_ros marker_publisher<br/>25 cm markers, Task 2"]
+        AR2["aruco_ros marker_publisher_cubes<br/>7 cm markers, Task 3"]
     end
 
-    subgraph NAV["Navigation — Nav2"]
-        SLAM["SLAM Toolbox<br/>(Task 1 only)"]
-        AMCL["AMCL<br/>(Tasks 2 and 3)"]
-        BT["bt_navigator<br/>planner + controller"]
+    subgraph NAV["Mapping and navigation"]
+        EXP["explore_lite<br/>Task 1"]
+        SLAM["SLAM Toolbox<br/>Task 1"]
+        AMCL["map server and AMCL<br/>Tasks 2 and 3"]
+        BT["Nav2<br/>planner and controller"]
     end
 
-    subgraph OURS["Project nodes"]
-        EXP["explore_lite<br/>frontier exploration"]
+    subgraph OURS["Nodes of this project"]
         T2["task2_navigator.py"]
         T3["task3_pick_place.py"]
     end
@@ -71,373 +66,352 @@ graph TD
     TIAGO -->|"/head_front_camera/rgb/image_raw"| AR2
     TIAGO -->|"/scan_raw"| SLAM
     TIAGO -->|"/scan_raw"| AMCL
-    AR1 -->|MarkerArray| T2
-    AR2 -->|MarkerArray| T3
-    AMCL -->|"/amcl_pose"| T2
+    TIAGO -->|"/scan_raw"| T2
+    AR1 -->|"/aruco_station/markers"| T2
+    AR2 -->|"/aruco_cubes/markers"| T3
+    AMCL -->|"/amcl_pose, /map"| T2
     AMCL -->|"/amcl_pose"| T3
     SLAM -->|"/map"| EXP
     EXP -->|NavigateToPose| BT
     T2 -->|NavigateToPose| BT
     T3 -->|NavigateToPose| BT
-    T3 -->|"AttachLink / DetachLink"| LA
+    T3 -->|"AttachLink, DetachLink"| LA
     BT -->|"/nav_vel"| TIAGO
-    T3 -->|FollowJointTrajectory| TIAGO
+    T2 -->|"FollowJointTrajectory, cmd_vel"| TIAGO
+    T3 -->|"FollowJointTrajectory, cmd_vel"| TIAGO
 ```
 
 ### Topic relays
 
-The course TIAGo stack and stock Nav2 disagree on topic names. Rather than patch the
-vendored packages, each launch file starts three `topic_tools relay` processes:
+The TIAGo workspace and Nav2 use different names for the same topics. The launch files start
+`topic_tools relay` processes instead of changing the packages:
 
-| From | To | Why |
-|---|---|---|
-| `/mobile_base_controller/odom` | `/odom` | Nav2 expects the standard odometry topic |
-| `/scan_raw` | `/scan` | Nav2 costmap observation source |
-| `/nav_vel` | `/mobile_base_controller/cmd_vel_unstamped` | Nav2 velocity output → TIAGo base controller |
-
-This keeps the project's dependencies to a clean, un-forked upstream.
-
-### Launch sequencing
-
-Nav2, the ArUco detectors and the task nodes each need the previous stage's topics and
-TF frames to exist before they start, so every launch file staggers startup with
-`TimerAction`:
-
-| | Task 1 | Task 2 | Task 3 |
+| From | To | Why | Tasks |
 |---|---|---|---|
-| Gazebo + TIAGo | 0 s | 0 s (`moveit:=true`) | 0 s (`moveit:=true`) |
-| Fold arm | 20 s | — | — |
-| Topic relays | 25–30 s | 5 s | 5 s |
-| Nav2 | 40 s (`slam:=True`) | 15 s (`map_path`) | 15 s (`map_path`) |
-| ArUco detector | — | 25 s (0.25 m) | 25 s (0.07 m) |
-| Task node | 55 s (`explore_lite`) | 35 s | 50 s |
-| Map saver | 475 s | — | — |
+| `/mobile_base_controller/odom` | `/odom` | Nav2 expects the standard odometry topic | 1, 2, 3 |
+| `/nav_vel` | `/mobile_base_controller/cmd_vel_unstamped` | From the velocity output of Nav2 to the base controller | 1, 2, 3 |
+| `/scan_raw` | `/scan` | Laser source of the Nav2 costmaps | 2, 3 |
 
-Task 3 waits until 50 s because AMCL needs a settled TF tree before global localization
-is meaningful.
+### Launch sequence
 
----
+Each stage needs the topics and TF frames of the one before it, so the launch files delay the
+stages with `TimerAction`. `navigation.launch.py` holds what Tasks 2 and 3 have in common:
+Gazebo, the relays and Nav2.
 
-## 3. Task 1 — Map generation
+| Stage | Task 1 | Task 2 | Task 3 |
+|---|---|---|---|
+| Gazebo and TIAGo | 0 s | 0 s | 0 s |
+| Fold the arm | 20 s | in the node | in the node |
+| Topic relays | 25 s and 30 s | 5 s | 5 s |
+| Nav2 | 40 s, with SLAM | 15 s, with the saved map | 15 s, with the saved map |
+| Marker detector | none | 25 s, 25 cm markers | 25 s, 7 cm markers |
+| Task | 55 s, `explore_lite` | 35 s, `task2_navigator.py` | 50 s, `task3_pick_place.py` |
+| Map saver | 475 s | none | none |
 
-Fully autonomous, no teleoperation. `explore_lite` selects frontiers on the SLAM Toolbox
-occupancy grid and issues `NavigateToPose` goals until no frontier remains; the launch
-file then invokes `map_saver_cli`.
+Task 3 waits until 50 s because AMCL needs a settled TF tree for the global localization.
 
-The one non-obvious step is **folding the arm at t = 20 s** before exploration begins.
-TIAGo's default arm pose intrudes into the base laser's field of view, which paints
-phantom obstacles into the map and makes frontier selection thrash. The fold goal
-`[2.6, -1.5, 0.6, 2.0, 1.2, -1.39, 2.0]` clears the laser plane.
+## Task 1: map generation
 
-Result: a complete 5 cm/cell grid of the scenario, `origin [-3.49, -8.24, 0]`, saved to
-[`../maps/`](../maps).
+`explore_lite` picks frontiers on the occupancy grid of SLAM Toolbox and sends them to Nav2 as
+`NavigateToPose` goals until none remains. The launch file then runs `map_saver_cli`.
 
----
+The arm is folded at 20 s, before the exploration begins. In its default pose the arm of TIAGo
+stands in the view of the base laser. That paints obstacles into the map that do not exist, and
+the choice of frontiers jumps back and forth. The joint positions
+`[2.6, -1.5, 0.6, 2.0, 1.2, -1.39, 2.0]` keep it clear of the laser plane.
 
-## 4. Task 2 — Localization and station discovery
+The result is a grid of 5 cm cells with the origin `[-3.49, -8.24, 0]`, in [`../maps/`](../maps).
 
-`scripts/task2_navigator.py`, node name `aruco_navigator`.
+## Task 2: localization and station discovery
+
+`scripts/task2_navigator.py`, started by the launch file under the node name `task2_navigator`.
 
 ```mermaid
 stateDiagram-v2
     [*] --> INIT
-    INIT --> LOCALIZE: teleport to random pose
-    LOCALIZE --> DISCOVER_PICK: AMCL covariance converged
+    INIT --> LOCALIZE: robot moved to its start pose, arm folded
+    LOCALIZE --> DISCOVER_PICK: AMCL converged, or 150 s over
     DISCOVER_PICK --> GOTO_PICK: marker 26 confirmed
-    GOTO_PICK --> DISCOVER_PLACE: standoff reached
+    GOTO_PICK --> DISCOVER_PLACE: station reached
     DISCOVER_PLACE --> GOTO_PLACE: marker 238 confirmed
-    GOTO_PLACE --> DONE: standoff reached
-    DONE --> [*]: write found_markers.yaml
+    GOTO_PLACE --> DONE: station reached
+    DONE --> [*]: found_markers.yaml written
 
-    DISCOVER_PICK --> DISCOVER_PICK: next patrol viewpoint
-    DISCOVER_PLACE --> DISCOVER_PLACE: next patrol viewpoint
+    DISCOVER_PICK --> DISCOVER_PICK: next viewpoint
+    DISCOVER_PLACE --> DISCOVER_PLACE: next viewpoint
 ```
 
-### 4.1 Global localization
+A marker counts whenever it is seen. If the place marker turns up while the robot looks for the
+pick station, the state `DISCOVER_PLACE` ends at once later on.
 
-The robot is started from a pose different from the mapping start, so AMCL must solve the
-global problem. The node calls `/reinitialize_global_localization` and then **gates on
-covariance rather than on elapsed time**:
+### Global localization
 
-```python
-AMCL_COV_XY  = 0.07
-AMCL_COV_YAW = 0.15
-LOCALIZE_MIN_ROTATIONS = 2.5
-LOCALIZE_RETRIGGER_EVERY = 40.0
-```
+The launch file moves the robot away from the place where the mapping began, so AMCL has to
+solve the global problem. The node calls `/reinitialize_global_localization`, which spreads the
+particles over the whole map, and then waits for a measurement and not for a time: the
+covariances of AMCL have to fall below 0.07 for x and y and below 0.15 for yaw.
 
-The base spins at 0.4 rad/s for at least 2.5 rotations to feed the particle filter varied
-laser geometry. If covariance has not converged after 40 s the global initialisation is
-re-triggered, and a short 0.15 m/s translation nudge is applied — this breaks the
-symmetric-corridor ambiguity that a pure in-place spin cannot resolve. Hard timeout
-150 s.
+Meanwhile the robot turns at 0.4 rad/s, and after every full turn it drives for 1.5 s at
+0.15 m/s, forwards and backwards by turns. In a symmetric corridor the scan looks the same from
+several poses, and turning on the spot does not change that. The short drives do.
 
-### 4.2 Patrol viewpoint sampling and active perception
+After the first 2.5 turns the node checks every 40 s whether the sum of the covariances has
+fallen by 30 % since the last check. If not, it spreads the particles again. After 150 s it goes
+on without convergence.
 
-Rather than hardcoded search waypoints, candidate viewpoints are drawn from the live
-`/map` `OccupancyGrid`:
+### Search
+
+Viewpoints are drawn at random from the free cells of `/map`:
 
 | Constraint | Value |
 |---|---|
-| Minimum clearance from any occupied cell | 0.80 m |
-| Minimum spacing between viewpoints | 2.00 m |
-| Viewpoints generated | 8 |
-| Rejection-sampling attempts | up to 400 |
+| Distance from any cell that is not free | 0.80 m |
+| Distance between viewpoints | 2.00 m |
+| Distance from viewpoints of earlier patrols | 1.50 m |
+| Distance from places where the robot got stuck | 1.50 m |
+| Viewpoints per patrol | 8 |
+| Draws | up to 400, then 400 more with half of the earlier viewpoints forgotten |
 
-Driving past a marker is not enough to see it — a marker mounted on a side surface never
-enters a forward-facing camera frame. The discovery cycle therefore combines base motion
-with **active head scanning**, in three phases per viewpoint:
+If 8 viewpoints cannot be found like that, the rest are any free cells. At the end of a patrol a
+new one is drawn, so the search does not run out of targets.
 
-| Phase | Action | Duration |
+A marker on a side surface never enters the picture of a camera that looks straight ahead. At
+each viewpoint the robot therefore looks around before it drives on:
+
+| Step | Motion | Duration |
 |---|---|---|
-| 0 | Full base spin at 0.25 rad/s, head pitched to −0.05 rad | `2π / 0.25 × 1.15` ≈ 29 s |
-| 1 | Head pans **+0.4 rad** left, hold | 1.5 s |
-| 2 | Head pans **−0.8 rad** right, hold | 1.5 s |
+| Turn | The base turns at 0.25 rad/s, head at −0.05 rad pitch | `2π / 0.25 × 1.15`, about 29 s |
+| Scan left | The head pans to +0.4 rad (23°) | 1.5 s |
+| Scan right | The head pans to −0.8 rad (46°) | 1.5 s |
 
-The robot then navigates to the next sampled viewpoint and repeats. When the patrol list
-is exhausted it is resampled, so the search never terminates for lack of targets.
+### Detection filter
 
-### 4.3 Detection filtering
+ArUco detection has false positives, most of all at flat angles. A station is confirmed when the
+detections pass these limits:
 
-A raw ArUco stream contains false positives, especially at grazing angles. A detection is
-only promoted to a station pose once it passes:
-
-| Gate | Value |
+| Limit | Value |
 |---|---|
-| Range | 0.30 m – 6.00 m |
-| Height above floor | 0.00 m – 2.20 m |
-| Consistent detections required | 3 |
-| Within radius | 0.50 m |
+| Range | 0.30 m to 6.00 m |
+| Height above the floor | 0.00 m to 2.20 m |
+| Detections that agree | 3 |
+| Distance from their mean | 0.50 m |
 
-### 4.4 Standoff pose from the marker normal
+### Pose in front of a station
 
-The navigation goal is *not* the marker position. Using PyKDL, the marker frame is read
-from TF and a goal frame is constructed 0.60 m along the marker's outward normal, with
-the robot's heading set to face the marker:
+The goal is not the marker itself but the point 0.60 m from it on the line to the robot, with the
+robot facing the marker. The robot saw the marker from that side, so the side is free of walls.
+PyKDL carries the detection from `base_footprint` to `map`. Only if the position of the robot is
+still unknown does the normal of the marker give the direction instead.
 
-```
-goal = T_map←marker · Frame(rot_align, Vector(0, 0, APPROACH_DIST))
-```
+The drive ends early once the robot is within 1.20 m of the marker.
 
-This yields a pose the arm can work from, and it generalises to any station placement.
+### Reaction to obstacles
 
-### 4.5 Reactive safety layer
-
-Nav2's recovery behaviours do not cover every case in cluttered rooms, so a
-`/scan_raw` subscriber runs an independent monitor:
+The recovery of Nav2 does not cover every case in cluttered rooms, so the node also watches
+`/scan_raw` itself:
 
 | Parameter | Value |
 |---|---|
-| Front cone | 32° |
-| Stop distance | 0.40 m |
-| Debounce | 3 consecutive frames |
-| Back-up | 1.2 s |
-| Escape sectors evaluated | 12 |
-| Consecutive emergencies before full recovery | 3 |
+| Watched sector | ±32° around the front |
+| Distance that counts as blocked | 0.40 m |
+| Scans in a row | 3 |
 
-On trigger, the node cancels the Nav2 goal, backs up if the rear is clear
-(> 0.50 m), rotates toward the freest of 12 angular sectors, drives forward 1.0 s, and
-re-issues the goal.
+When the front is blocked, the node cancels the Nav2 goal and stops. The rest depends on the
+space behind the robot:
 
-### 4.6 Output
+- With 0.50 m or more behind it, the robot backs up for 1.2 s. Every third time in a row it then
+  also turns for 3 s in a random direction.
+- With less, it turns to the clearest of 12 sectors and, if the way there is free, drives
+  forwards for 1 s. The place is remembered, and new viewpoints keep away from it.
 
-On success the node writes both station poses to `found_markers.yaml`:
+After that the state goes on and sends its goal again.
+
+### Saved station poses
+
+At the end the node writes both poses to `found_markers.yaml`. These are the poses in front of
+the stations and not those of the markers. From the recorded run:
 
 ```yaml
 marker_26:   { x: 1.2259, y: -1.9627, z: 0.0, qz: -0.1985, qw: 0.9801 }   # pick
 marker_238:  { x: 1.2921, y: -7.1602, z: 0.0, qz:  0.8997, qw: -0.4365 }  # place
 ```
 
----
+## Task 3: pick and place
 
-## 5. Task 3 — Pick and place
-
-`scripts/task3_pick_place.py`, node name `task3_pick_place`.
+`scripts/task3_pick_place.py`, started by the launch file under the node name
+`pick_place_navigator`.
 
 ```mermaid
 stateDiagram-v2
     [*] --> INIT
-    INIT --> LOCALIZE: fold arm, load found_markers.yaml
-    LOCALIZE --> GOTO_PICK: covariance converged
-    GOTO_PICK --> DISCOVER_CUBE
-    DISCOVER_CUBE --> GRASP: cube pose confirmed
-    GRASP --> GOTO_PLACE: AttachLink succeeded
-    GOTO_PLACE --> PLACE
-    PLACE --> GOTO_PICK: cube 63 done → fetch 582
+    INIT --> LOCALIZE: arm folded, station poses loaded
+    LOCALIZE --> GOTO_PICK: AMCL converged, or 150 s over
+    GOTO_PICK --> DISCOVER_CUBE: station reached
+    DISCOVER_CUBE --> GRASP: cube detected
+    GRASP --> GOTO_PLACE: gripper closed, arm folded
+    GOTO_PLACE --> PLACE: station reached
+    PLACE --> GOTO_PICK: next cube
     PLACE --> DONE: both cubes placed
     DONE --> [*]
-
-    DISCOVER_CUBE --> DONE: timeout after 3 retries
-    GRASP --> DONE: failed after 3 retries
 ```
 
-### 5.1 Two independent ArUco detectors
+Every state can also end in `DONE` when a step fails, see [Failures](#failures).
 
-Station markers are 25 cm; cube markers are 7 cm. A single detector cannot be calibrated
-for both — pose error scales with the mismatch between the configured and the true marker
-size. Task 3 therefore runs a **second** `marker_publisher` instance:
+### Cube detection
 
-| Instance | `marker_size` | `reference_frame` | Output topic |
-|---|---|---|---|
-| `marker_publisher` | 0.25 | `base_footprint` | `/aruco_station/markers` |
-| `marker_publisher_cubes` | 0.07 | `base_footprint` | `/aruco_cubes/markers` |
+The error of an ArUco pose grows with the difference between the configured and the real size of
+the marker, so one detector cannot serve both sizes. Each task starts its own:
 
-Cube poses arrive directly in `base_footprint`, which is the natural frame for arm
-targets and avoids a TF round-trip through `map`.
+| Task | Node | `marker_size` | `reference_frame` | Output |
+|---|---|---|---|---|
+| 2 | `marker_publisher` | 0.25 | `base_footprint` | `/aruco_station/markers` |
+| 3 | `marker_publisher_cubes` | 0.07 | `base_footprint` | `/aruco_cubes/markers` |
 
-### 5.2 Cube detection gating
+The arm needs the cube relative to the robot, and `base_footprint` gives just that, without a
+detour through `map`.
 
-Tighter than the station gates, because the arm commits to the result:
+In `DISCOVER_CUBE` the base turns on the spot at 0.35 rad/s in one direction, with the head at
+−0.55 rad pitch, until the marker of the cube is confirmed. The limits are tighter than for the
+stations, because the arm acts on the result:
 
-| Gate | Value |
+| Limit | Value |
 |---|---|
-| Range | 0.15 m – 2.00 m |
-| Consistent detections | 2 |
-| Within radius | 0.05 m |
-| Search timeout | 20 s |
+| Range | 0.15 m to 2.00 m |
+| Detections that agree | 2 |
+| Distance from their mean | 0.05 m |
+| Search time | 20 s, about 400° of turning |
 
-During `DISCOVER_CUBE` the base turns on the spot at 0.35 rad/s, in one direction, with the
-head pitched to −0.55 rad until the target marker is seen consistently. In the 20 s of the
-search that is about 400°, a little more than a full circle. The marker callback **ignores every ID
-except the current target**, so the prescribed order (63 before 582) is enforced by
-construction rather than by hand-sequencing: `CUBE_SEQUENCE = [63, 582]` is iterated, and
-after `PLACE` the index advances and the machine re-enters `GOTO_PICK` rather than
-finishing. The second cube runs the identical code path with a different target ID.
+The detection ignores every marker except the one of the current cube. `CUBE_SEQUENCE = [63, 582]`
+sets the order: after `PLACE` the index moves on and the same states run for the next cube.
 
-### 5.3 Manipulation sequence
+### Manipulation
 
-Joint groups are driven through four separate `FollowJointTrajectory` action clients
-(`arm_controller`, `torso_controller`, `gripper_controller`, `head_controller`):
+The node moves the joints through one `FollowJointTrajectory` client each for the arm, the torso,
+the gripper and the head:
 
 | Phase | Torso | Head pitch | Gripper |
 |---|---|---|---|
-| Navigating | 0.10 m | −0.35 rad | closed |
-| Cube search | 0.20 m | −0.55 rad | — |
-| Grasp | 0.20 m | −0.55 rad | 0.044 → 0.030 m |
-| Place | 0.20 m → 0.30 m | −0.60 rad | 0.030 → 0.044 m |
+| Driving to a station | 0.10 m after the first grasp | −0.35 rad | unchanged |
+| Cube search | unchanged | −0.55 rad | unchanged |
+| Grasp | 0.20 m, then 0.10 m | −0.55 rad | 0.044 m, then 0.030 m |
+| Place | 0.20 m, 0.30 m, then 0.10 m | −0.35 rad | 0.030 m, then 0.044 m |
 
-Two reference joint configurations anchor the motions:
-
-```python
-ARM_FOLD   = [2.60, -1.50,  0.60, 2.00, 1.20, -1.39, 2.00]  # transit pose
-BASE_REACH = [1.44,  0.50, -0.40, 1.20, 0.60, -0.30, 2.00]  # nominal pre-grasp pose
-```
-
-**Pick — derived from the detection.** `_calculate_arm_position_from_cube()` maps the
-cube's `(x, y, z)` in `base_footprint` onto joints 1, 2, 3 and 5 through a clamped linear
-fit calibrated on the TIAGo arm, starting from `BASE_REACH`:
+Two sets of arm joint positions are the basis of all motions:
 
 ```python
-arm_pos[0] = clamp(1.0 + (cx - 0.3) * 1.2,  0.8,  2.0)
-arm_pos[1] = clamp(0.3 +  cy * 1.2,        -0.5,  0.9)
-arm_pos[2] = clamp(-0.4 + cz * 0.3,        -0.6, -0.1)
-arm_pos[4] = clamp( 0.5 + cz * 0.2,         0.3,  0.7)
+ARM_FOLD   = [2.60, -1.50,  0.60, 2.00, 1.20, -1.39, 2.00]  # for driving
+BASE_REACH = [1.44,  0.50, -0.40, 1.20, 0.60, -0.30, 2.00]  # over the table
 ```
 
-The arm then descends 0.05 rad on joint 3 to close on the cube. This is an **empirical
-mapping, not an inverse-kinematics solution** — MoveIt is launched for the simulation but
-is not used to plan the grasp. It is closed-loop on the detection and open-loop on the
-kinematics, which is why the clamps exist. If no cube pose is available the code falls
-back to `BASE_REACH`.
+**The pick follows the detection.** `_calculate_arm_position_from_cube()` turns the position of
+the cube in `base_footprint` into the joints 1, 2, 3 and 5. The others stay at `BASE_REACH`:
 
-**Place — open loop.** The release sequence does *not* solve for a drop point. Having
-navigated to the standoff pose derived from marker 238, the node runs a fixed script:
-`BASE_REACH` → descend by `PLACE_LOWER = −0.10` → raise torso to 0.30 m → **rotate the
-base 120° left** → open gripper → `DetachLink` → lift 0.10 → fold → lower torso. The
-120° rotation is what carries the cube over the place surface. This works because the
-standoff pose in front of the marker is repeatable, but it is the weakest part of the
-design — see [§7](#7-known-limitations).
+```python
+positions[0] = clamp( 1.0 + (x - 0.3) * 1.2,  0.8,  2.0)
+positions[1] = clamp( 0.3 + y * 1.2,         -0.5,  0.9)
+positions[2] = clamp(-0.4 + z * 0.3,         -0.6, -0.1)
+positions[4] = clamp( 0.5 + z * 0.2,          0.3,  0.7)
+```
 
-### 5.4 Grasping
+This is a linear fit that was found by trial on this arm, not inverse kinematics. MoveIt runs in
+the simulation, but nothing here uses it to plan. From there joint 3 lowers the gripper by
+0.05 rad, the gripper closes, `/ATTACHLINK` joins the cube to it, and the arm folds.
 
-The assignment permits the Link Attacher plugin but requires visible gripper actuation
-and reasonable end-effector alignment. The node therefore:
+**The place is a fixed sequence.** From the pose in front of the station the robot raises the
+torso, reaches out to `BASE_REACH`, lowers joint 3 by 0.10 rad, raises the torso to 0.30 m, turns
+the base 120° to the left, opens the gripper, calls `/DETACHLINK`, lifts and folds the arm and
+lowers the torso. The turn brings the cube over the table. This works because the robot always
+stops at the same pose, but it is the weakest part of the design.
 
-1. Aligns the end-effector over the detected cube pose and descends.
-2. Commands a **real gripper trajectory** (0.044 → 0.030 m on both finger joints) — the
-   closing is visible in simulation.
-3. Only then calls `/ATTACHLINK` to make the grasp rigid.
-4. At the place location, descends, calls `/DETACHLINK`, and opens the gripper.
+### Grasping
 
-No simulation friction or physics parameters were modified.
+The gripper really closes, on both finger joints, before the Link Attacher joins the cube to it,
+and it opens before the link is taken away. Friction and other physics parameters of the
+simulation are unchanged. If the Link Attacher does not answer or refuses, the node logs that and
+goes on with what the closed gripper holds by friction.
 
-### 5.5 Concurrency
+### Threads
 
-The node runs on a `MultiThreadedExecutor` with a `ReentrantCallbackGroup`. Without this,
-the ArUco and AMCL callbacks would starve while a blocking `FollowJointTrajectory` goal
-is in flight, and the node would act on stale perception.
+The node runs on a `MultiThreadedExecutor` with a `ReentrantCallbackGroup`. The state machine
+waits for each motion to end, and in the meantime the AMCL and marker callbacks and the answers
+of the action servers have to get through.
 
-### 5.6 Failure handling
+### Failures
 
-`MAX_RETRIES = 3` per phase. Each phase reports its own failure reason and the machine
-transitions to `DONE` rather than hanging, so a run always terminates with a clear
-verdict in the log.
+A motion or a drive that fails is tried three times (`MAX_ATTEMPTS`). If the third attempt also
+fails, or if the cube does not turn up or the station poses are missing, the node logs the reason
+and goes to `DONE`. The last line of the log is `TASK 3 COMPLETE.` or, for example,
+`TASK 3 ABORTED: 1 of 2 cubes placed.` The torso is an exception: it only helps the arm, so the
+sequence goes on without it.
 
----
+## ROS interfaces
 
-## 6. ROS interface summary
+### Subscribed topics
 
-### Subscribed
-
-| Topic | Type | Used by |
+| Topic | Type | Task |
 |---|---|---|
-| `/map` | `nav_msgs/OccupancyGrid` | Task 2 (patrol sampling) |
-| `/amcl_pose` | `geometry_msgs/PoseWithCovarianceStamped` | Tasks 2, 3 |
-| `/scan_raw` | `sensor_msgs/LaserScan` | Task 2 (safety monitor) |
-| `/aruco_station/markers` | `aruco_msgs/MarkerArray` | Task 2 |
-| `/aruco_cubes/markers` | `aruco_msgs/MarkerArray` | Task 3 |
+| `/map` | `nav_msgs/OccupancyGrid` | 2 |
+| `/scan_raw` | `sensor_msgs/LaserScan` | 2 |
+| `/aruco_station/markers` | `aruco_msgs/MarkerArray` | 2 |
+| `/aruco_cubes/markers` | `aruco_msgs/MarkerArray` | 3 |
+| `/amcl_pose` | `geometry_msgs/PoseWithCovarianceStamped` | 2, 3 |
 
-### Published
+### Published topics
 
-| Topic | Type |
-|---|---|
-| `/mobile_base_controller/cmd_vel_unstamped` | `geometry_msgs/Twist` |
+| Topic | Type | Task |
+|---|---|---|
+| `/mobile_base_controller/cmd_vel_unstamped` | `geometry_msgs/Twist` | 2, 3 |
 
 ### Action clients
 
-| Action | Type |
-|---|---|
-| `navigate_to_pose` | `nav2_msgs/NavigateToPose` |
-| `arm_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` |
-| `torso_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` |
-| `gripper_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` |
-| `head_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` |
+| Action | Type | Task |
+|---|---|---|
+| `navigate_to_pose` | `nav2_msgs/NavigateToPose` | 2, 3 |
+| `arm_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` | 2, 3 |
+| `head_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` | 2, 3 |
+| `torso_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` | 3 |
+| `gripper_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` | 3 |
 
 ### Service clients
 
-| Service | Type |
-|---|---|
-| `/reinitialize_global_localization` | `std_srvs/Empty` |
-| `/ATTACHLINK` | `linkattacher_msgs/AttachLink` |
-| `/DETACHLINK` | `linkattacher_msgs/DetachLink` |
+| Service | Type | Task |
+|---|---|---|
+| `/reinitialize_global_localization` | `std_srvs/Empty` | 2, 3 |
+| `/ATTACHLINK` | `linkattacher_msgs/AttachLink` | 3 |
+| `/DETACHLINK` | `linkattacher_msgs/DetachLink` | 3 |
 
----
+### Parameters of Task 2
 
-## 7. Known limitations
+| Parameter | Default | Meaning |
+|---|---|---|
+| `head_pitch_nav` | −0.35 | Head pitch while the robot localizes itself and drives to a viewpoint, in rad |
+| `head_pitch_search` | −0.05 | Head pitch while it searches and drives to a station, in rad |
+| `test_teleport` | `false` | Move the robot in Gazebo at the start. The launch file sets it to `true` |
+| `test_teleport_x`, `_y`, `_yaw` | 0.0 | The start pose, in the world frame of Gazebo |
+| `test_teleport_model` | `tiago` | Name of the robot's model in Gazebo |
 
-- **Task 1 map saving is on a fixed 475 s timer**, not on an `explore_lite` completion
-  signal. Exploration finishes well inside that window in the `group26` world, but a
-  larger world would need the timer raised or the saver triggered from the
-  "all frontiers traversed" event.
-- **Task 2 patrol sampling is stochastic.** With an unlucky viewpoint draw the discovery
-  phase can take noticeably longer, though the 8-viewpoint, 2 m-spacing configuration
-  covered the scenario reliably across our runs.
-- **The place motion is open loop.** Unlike the grasp, the release is a fixed joint
-  script plus a 120° base rotation rather than a pose solved from marker 238. It relies
-  on the marker-derived standoff pose being repeatable; a place surface at a different
-  height or depth than the exam scenario's would need the sequence retuned. Solving the
-  drop point from the marker, the way the standoff pose already is, is the obvious next
-  step.
-- **No inverse kinematics.** Grasp joint angles come from a clamped linear fit of the
-  cube position, calibrated empirically on this arm. MoveIt is available in the launch
-  configuration but is not used for planning, so the approach does not transfer to a
-  different manipulator.
-- **Cube grasping assumes a top-down approach** on a horizontal surface. Cubes on a
-  tilted or elevated surface outside the torso's 0.10–0.30 m range are not handled.
-- **The robot tipped over at the end of one recorded run**, after `TASK 3 COMPLETE` had
-  been logged, during the final arm fold with the torso raised. The task had already
-  succeeded, but the transit pose is evidently close to the stability limit with the
-  torso extended; folding before raising, or lowering the torso first, would remove the
-  risk.
-- **The reactive safety layer can fight Nav2's own recovery** in tight corners; the
-  `MAX_CONSECUTIVE_EMERGENCIES = 3` counter exists to break that loop.
+## Known limitations
+
+- **The map of Task 1 is saved after a fixed 475 s**, not when `explore_lite` has finished. The
+  exploration of the recorded world ends well before that. A larger world needs a later time, or
+  a saver that waits for the message `All frontiers traversed`.
+- **The time of the search in Task 2 varies.** The viewpoints are random, and with bad luck the
+  marker is in the last one.
+- **The release in Task 3 is open loop.** It relies on the robot always stopping at the same pose
+  in front of the table. A table of another height or depth needs new values. The next step would
+  be to compute the drop point from the marker, as the pose in front of the station already is.
+- **Task 3 times its turns with the clock of the computer.** When the simulation runs slower than
+  real time, the robot turns less than the commanded 120° and 400°. The recorded runs, at a
+  real-time factor of 0.4 to 0.8, include this effect.
+- **There is no inverse kinematics.** The fit from the cube to the joints was found by trial on
+  this arm and does not carry over to another one.
+- **The grasp is not checked.** The gripper closes to a fixed width, and the Link Attacher joins
+  the cube to it at whatever distance the two have.
+- **The arm reaches from above onto a level surface.** Cubes on a slope, or at a height that the
+  torso cannot make up for with its 0.10 m to 0.30 m, are not handled.
+- **The robot fell over at the end of one recorded run**, after `TASK 3 COMPLETE.` had been
+  logged. It folds the arm while the torso is still raised, which seems to be close to the limit
+  of its stability. Lowering the torso first would remove the risk.
+- **The reaction to obstacles can work against the recovery of Nav2** in tight corners. The random
+  turn after every third time in a row (`MAX_CONSECUTIVE_EMERGENCIES`) is there to break that
+  loop.

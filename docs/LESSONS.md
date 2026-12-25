@@ -1,155 +1,132 @@
-# Challenges and Lessons Learned
+# Challenges and lessons learned
 
-What actually went wrong during development, and what we changed in response. Ordered by
-task; the cross-cutting lessons are at the end.
+What went wrong during the development, and what we changed.
 
----
+- [Task 1: map generation](#task-1-map-generation)
+- [Task 2: localization and station discovery](#task-2-localization-and-station-discovery)
+- [Task 3: pick and place](#task-3-pick-and-place)
+- [What we take from it](#what-we-take-from-it)
 
-## Task 1 — Map generation
+## Task 1: map generation
 
-### Odometry topic mismatch
+### Two names for the same topic
 
-**Problem.** Nav2 subscribes to `/odom`, but TIAGo publishes wheel odometry on
-`/mobile_base_controller/odom`. Nothing crashed and no error appeared — the robot simply
-never localised. The same mismatch exists for `/scan_raw` → `/scan` and for the velocity
-command topic.
+**Problem.** Nav2 listens to `/odom`, but TIAGo publishes its odometry on
+`/mobile_base_controller/odom`. Nothing crashed and no error appeared: the robot just never
+localized. The laser scan and the velocity commands have the same mismatch.
 
-**Response.** Bridged all three with `topic_tools relay` processes in the launch files
-rather than patching third-party configuration. Forking the vendored packages would have
-worked too, but it would have made the workspace impossible to update cleanly.
+**Solution.** The launch files start `topic_tools relay` processes for the three topics. A
+change in the packages themselves would have worked too, but it would have made them hard to
+update.
 
-### Odometry drift and laser noise
+### Drift and noise in the map
 
-**Problem.** Drift smears walls in the occupancy grid and can leave duplicated geometry —
-two parallel walls where there is one.
+**Problem.** Drift of the odometry smears the walls and can draw one wall as two parallel ones.
 
-**Response.** Relied on SLAM Toolbox's pose-graph loop closure rather than trying to tune
-it away, and ensured the exploration pattern revisited areas so the graph had closures to
-optimise against. Loop closure, not parameter tuning, is what produces a clean map.
+**Solution.** We relied on the loop closure of SLAM Toolbox instead of tuning the drift away,
+and made sure that the robot came back to places it had already seen. The loop closures made the
+map clean, not the parameters.
 
-### Exploration stalling in doorways
+### Standing still in doorways
 
-**Problem.** Tight passages plus costmap inflation occasionally left no admissible local
-trajectory, and the robot would sit still rather than route around.
+**Problem.** In narrow passages the inflated costmap sometimes left no path for the controller,
+and the robot stopped instead of driving around.
 
-**Response.** Balanced the inflation radius against the actual robot footprint, and let
-Nav2's recovery behaviours clear the costmap and re-plan instead of adding our own
-special case.
+**Solution.** We fitted the inflation radius to the size of the robot and let the recovery of
+Nav2 clear the costmap and plan again, without a special case of our own.
 
-### Arm posture corrupting the map
+### The arm in the map
 
-**Problem.** TIAGo's default arm pose intrudes into the base laser's field of view,
-painting phantom obstacles into the grid and making frontier selection thrash.
+**Problem.** In its default pose the arm stands in the view of the base laser. It painted
+obstacles into the map that do not exist, and the choice of frontiers jumped back and forth.
 
-**Response.** The launch file folds the arm to `ARM_FOLD` at t = 20 s, before exploration
-begins.
+**Solution.** The launch file folds the arm at 20 s, before the exploration begins.
 
----
+## Task 2: localization and station discovery
 
-## Task 2 — Localization and discovery
+### Localization from an unknown pose
 
-### Global localization from a random pose
+**Problem.** AMCL starts without any idea of the pose. In a symmetric corridor the scan looks
+the same from several places, and no filter can tell them apart from a single one: the
+information is not there.
 
-**Problem.** AMCL starts fully uncertain, and symmetric corridors cause perceptual
-aliasing that no filter can resolve from a single viewpoint — the scan genuinely looks
-the same from several poses, so the information is not there to be extracted.
+**Solution.** The robot turns during `LOCALIZE` and drives a little after every full turn. The
+state ends when the covariances fall below a limit and not after a time. Particles that look
+like one tight group can still be wrong, so a number decides.
 
-**Response.** Commanded exploratory motion during `LOCALIZE` — a minimum of 2.5 rotations
-plus translation nudges — and gated the transition out of the state on a measured
-covariance threshold rather than on elapsed time. A visually tight particle cloud can
-still be wrong; the numeric gate is what makes the run repeatable.
+### Plans that fail
 
-### Planner failure and goal aborts
+**Problem.** The global planner sometimes found no plan
+(`GridBased: failed to create plan with tolerance 0.50`), and goals were aborted on the way.
 
-**Problem.** The global planner intermittently failed to produce a valid plan
-(`GridBased: failed to create plan with tolerance 0.50`) and goals were cancelled
-mid-execution.
+**Solution.** An aborted goal is a normal event. Nav2 clears the costmap and plans again, and
+the state machine sends the goal once more. Where the robot seems to hesitate in the recordings,
+this is what happens.
 
-**Response.** Treated aborts as expected events rather than fatal ones: Nav2 recovery
-clears the costmap and re-plans, and the state machine retries. Runs that look hesitant
-in the recordings are recovery behaviours working as designed.
+### Markers beside the path
 
-### Detecting markers off the direct path
+**Problem.** A robot that only looks ahead does not see a marker on a side surface, even when it
+drives past at one metre.
 
-**Problem.** A marker mounted on a side surface is invisible to a robot that only looks
-straight ahead while driving, so a route that passes within a metre of a station can
-still miss it.
+**Solution.** At each viewpoint the robot turns once and then moves its head to the left and to
+the right. This costs time but finds far more markers. Where the robot looks matters as much as
+where it drives.
 
-**Response.** Added active head scanning at each patrol viewpoint — a full base spin,
-then a head pan left and right — trading a little search time for a much higher
-detection probability. Perception coverage turned out to be a motion-planning problem:
-where the robot *looks* matters as much as where it drives.
+## Task 3: pick and place
 
----
+### The height of the table
 
-## Task 3 — Pick and place
+**Problem.** At the height of the pick table the arm has few valid positions. With a small error
+in the pose a target was not just awkward but out of reach.
 
-### Reachability at surface height
+**Solution.** The torso lifts the arm to a better height before it reaches out: 0.20 m for the
+grasp, 0.10 m for driving.
 
-**Problem.** The pick surface sits where the 7-DoF arm has a narrow band of valid
-configurations. Small pose errors made targets unreachable outright rather than merely
-awkward.
+### Markers of 7 cm
 
-**Response.** Used the lifting torso to bring the arm into a favourable working height
-(0.20 m for manipulation, 0.10 m for transit) before the approach, instead of reaching
-from a fixed torso position. The extra degree of freedom solved a problem the arm alone
-could not.
+**Problem.** The markers on the cubes are less than a third of the size of those at the
+stations, so their poses get worse quickly with distance and angle. With the detector set to
+25 cm the poses were good enough to drive to, but not to grasp with.
 
-### Detecting a 7 cm marker
+**Solution.** Task 3 starts its own detector, set to 7 cm and with its own topic. The robot
+searches from close by, and the head looks down by 0.55 rad so that the marker fills more of the
+picture.
 
-**Problem.** Cube markers are a third the size of the station markers, so pose estimates
-degrade quickly with distance and viewing angle. Reusing the 25 cm detector produced
-poses good enough to navigate toward but not to grasp with.
+### Slow simulation
 
-**Response.** Ran a **second** `aruco_ros` instance configured at `marker_size:=0.07` on
-its own topic, approached closely, and tilted the head to −0.55 rad so the marker fills
-more of the image before the arm commits. Perception accuracy is task-relative: the
-tolerance that satisfies navigation is not the tolerance that satisfies grasping.
+**Problem.** Gazebo ran at 0.4 to 0.8 of real time. Each full run took several minutes, and
+tuning the grasp needs many runs.
 
-### Simulation throughput
+**Solution.** We tested single states while the rest kept running, instead of starting the
+whole task again after each change.
 
-**Problem.** A real-time factor of roughly 0.4–0.7 meant every end-to-end test took
-several minutes, and manipulation tuning needs many iterations.
+### An honest grasp
 
-**Response.** Tested individual states against an already-running pipeline instead of
-re-running the whole mission for each change. Iteration speed, not ideas, became the
-limiting factor on the manipulation work.
+**Problem.** The Link Attacher can join a cube to the gripper from any distance. That would
+satisfy the simulator, but it is not a grasp.
 
-### Grasp reliability
+**Solution.** The sequence is always the same: open, reach, go down, close, and only then
+attach. The node does not check how well the cube sits between the fingers, though, see
+[Known limitations](ARCHITECTURE.md#known-limitations).
 
-**Problem.** A naive "attach the cube when close enough" approach would satisfy the
-simulator but not the grading criteria, which require visible gripper actuation and
-reasonable alignment.
+## What we take from it
 
-**Response.** Sequenced the grasp explicitly — open, reach, descend, close, *then*
-attach — so the behaviour is both physically sound and visibly correct. The cube is never
-silently teleported into the gripper.
+**Connections before algorithms.** Most early failures were transform trees, topic names and
+frames, and not SLAM, AMCL or the arm. Checking the TF tree and the topics first would have
+saved us days.
 
----
+**Measure instead of waiting.** Steps that ended after a time were unreliable, steps that ended
+on a measured value were repeatable. The covariance limit of AMCL is the best example.
 
-## Cross-cutting lessons
+**Failures belong to the plan.** The recordings run to the end because aborted goals, new plans
+and retries are part of the design.
 
-**Plumbing before algorithms.** Most early failures across all three tasks were transform
-trees, topic names and frame conventions — not SLAM, not AMCL, not the arm. Verifying the
-TF tree and topic graph before touching any algorithm parameter would have saved days.
+**Files between the tasks pay off.** Each task leaves a file for the next one, first a map and
+then the station poses, so Task 3 started from parts that were already tested. See
+[the chain of results](ARCHITECTURE.md#the-chain-of-results).
 
-**Measure, do not wait.** Every transition gated on a timeout became flaky; every one
-gated on a measured quantity became repeatable. This shaped all three state machines, and
-the AMCL covariance gate is the clearest example.
+**An explorer that stops by itself says more than a map that looks full.** `explore_lite` ends
+when no reachable frontier is left. A timer cannot tell that.
 
-**Design for failure, not the happy path.** Nav2's recovery behaviours are the reason the
-runs finish at all. Treating aborts, re-planning and retries as normal events is what
-makes autonomy survive contact with a real simulator.
-
-**Modularity paid for itself.** Because each task persisted a clean artefact — a map,
-then a marker file — Task 3 inherited two-thirds of its pipeline already tested. The
-[artefact chain](ARCHITECTURE.md#the-artefact-chain) was a design decision, not an
-accident.
-
-**A self-terminating explorer beats a map that merely looks complete.** `explore_lite`
-stopping because it ran out of reachable frontiers is a far stronger completeness claim
-than a timer expiring or a map that looks full to the eye.
-
-**Know what you did not solve.** The grasp is closed-loop on perception; the release is
-not. Being precise about that boundary is more useful than claiming the whole pipeline is
-adaptive — see [Known limitations](ARCHITECTURE.md#7-known-limitations).
+**Say what is not solved.** The grasp follows what the robot sees, the release does not. It
+helps more to say exactly where that line runs than to call the whole task adaptive.
