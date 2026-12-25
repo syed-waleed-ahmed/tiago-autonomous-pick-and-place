@@ -253,8 +253,9 @@ def load_script(name):
     _install('rclpy.qos', QoSProfile=Message, QoSDurabilityPolicy=Message(),
              QoSReliabilityPolicy=Message())
     _install('PyKDL', Frame=Frame, Rotation=Rotation, Vector=Vector)
-    _install('tf2_ros', TransformListener=lambda *args: None, Buffer=lambda: (
-        types.SimpleNamespace(lookup_transform=lambda *args, **options: identity)))
+    _install('tf2_ros', TransformException=LookupError, TransformListener=lambda *args: None,
+             Buffer=lambda: types.SimpleNamespace(
+                 lookup_transform=lambda *args, **options: identity))
     for module, content in {
         'action_msgs.msg': {'GoalStatus': Message(STATUS_SUCCEEDED=4)},
         'aruco_msgs.msg': {'MarkerArray': Message},
