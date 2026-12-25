@@ -65,7 +65,8 @@ def test_a_run_that_was_aborted_is_not_reported_as_complete(robot):
 
 
 def test_a_link_that_gazebo_refuses_is_not_reported_as_attached(robot):
-    robot.service_clients['/ATTACHLINK'].response = Message(success=False, message='Failed to find model')
+    robot.service_clients['/ATTACHLINK'].response = Message(
+        success=False, message='Failed to find model')
     robot.run()
     assert 'Cube 63 attached.' not in robot.log
     assert any('Failed to find model' in line for line in robot.log)
@@ -79,3 +80,16 @@ def test_ctrl_c_ends_the_node_without_an_error(script, monkeypatch):
 
     monkeypatch.setattr(script.TaskThreePickPlace, 'run', interrupted_run)
     script.main()
+
+
+def test_a_motion_that_keeps_failing_aborts_the_task_after_three_attempts(robot):
+    robot.action_clients['arm_controller/follow_joint_trajectory'].error_code = -4
+    robot.run()
+    assert len(robot.action_clients['arm_controller/follow_joint_trajectory'].goals) == 3
+    assert 'TASK 3 ABORTED: 0 of 2 cubes placed.' in robot.log
+
+
+def test_a_gripper_that_stops_at_the_cube_has_not_failed(robot):
+    robot.action_clients['gripper_controller/follow_joint_trajectory'].error_code = -5
+    robot.run()
+    assert 'TASK 3 COMPLETE.' in robot.log
