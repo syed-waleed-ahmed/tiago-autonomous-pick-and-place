@@ -1,5 +1,7 @@
 """The search of Task 2, driven with a simulated clock. See ros_stand_ins.py."""
 
+import math
+
 import pytest
 from ros_stand_ins import Message, load_script
 
@@ -39,9 +41,10 @@ def test_the_search_goes_on_when_the_place_marker_is_seen_first(navigator):
     seen_at = navigator.now
     run(navigator, 300)
     assert navigator.state == 'DISCOVER_PICK'
-    goals = navigator.action_clients['navigate_to_pose'].goal_times
-    assert any(time > seen_at for time in goals)
-    assert navigator.velocity_command_times[-1] > seen_at + 200
+    goals = navigator.action_clients['navigate_to_pose'].goals
+    assert any(time > seen_at for time, _ in goals)
+    last_command_time, _ = navigator.velocity_commands[-1]
+    assert last_command_time > seen_at + 200
 
 
 def test_a_place_marker_seen_first_is_not_searched_for_again(navigator):
@@ -53,3 +56,12 @@ def test_a_place_marker_seen_first_is_not_searched_for_again(navigator):
         run(navigator, 0.5)
         states.append(navigator.state)
     assert list(dict.fromkeys(states)) == ['GOTO_PICK', 'DISCOVER_PLACE', 'GOTO_PLACE']
+
+
+def test_the_log_gives_the_angle_that_the_head_turns(navigator):
+    run(navigator, 60)
+    head_goals = navigator.action_clients['head_controller/follow_joint_trajectory'].goals
+    pans = [goal.trajectory.points[0].positions[0] for _, goal in head_goals]
+    logged = [line for line in navigator.log if line.startswith('Scanning')]
+    assert logged == [f'Scanning: {abs(math.degrees(pan)):.0f} degrees {side}'
+                      for pan, side in zip(filter(None, pans), ('left', 'right'))]

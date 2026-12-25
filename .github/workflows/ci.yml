@@ -32,28 +32,7 @@ jobs:
         run: python -m pip install --quiet pytest numpy pyyaml
 
       - name: Compile all Python sources
-        run: |
-          python -m compileall -q tiago_exam/scripts tiago_exam/launch
+        run: python -m compileall -q tiago_exam/scripts tiago_exam/launch
 
       - name: Run the tests
         run: python -m pytest tests
-
-      - name: Validate YAML configuration
-        run: |
-          python - <<'PY'
-          import glob, yaml
-          for f in glob.glob('tiago_exam/config/*.yaml') + glob.glob('maps/*.yaml'):
-              with open(f) as fh:
-                  yaml.safe_load(fh)
-              print(f'{f} OK')
-          PY
-
-      - name: Check map files are consistent
-        run: |
-          python - <<'PY'
-          import os, yaml
-          meta = yaml.safe_load(open('maps/map.yaml'))
-          image = os.path.join('maps', meta['image'])
-          assert os.path.isfile(image), f'map.yaml references missing image: {image}'
-          print(f"{image} present, resolution {meta['resolution']} m/cell")
-          PY

@@ -1,159 +1,150 @@
 # Results
 
-Recorded outcomes for the three tasks in the `group26` simulation environment.
-All screenshots are from complete end-to-end runs — no manual intervention and no
-teleoperation. Navigation goals and grasp poses are derived from live ArUco detections;
-the one open-loop exception is documented in the
-[checklist](#requirement-checklist) below.
+What the robot did in the recorded runs, without teleoperation.
+[`ARCHITECTURE.md`](ARCHITECTURE.md) explains how it works.
 
-| Task | Requirement | Outcome |
+| Task | Goal | Outcome |
 |---|---|---|
-| 1 — Map generation | Autonomously map the whole scenario | Complete map, exploration self-terminated |
-| 2 — Navigation | Localize from a random pose, discover and reach both ArUco stations | Both stations found and reached, poses persisted |
-| 3 — Pick and place | Transport cube 63 then cube 582 from pick to place | Both cubes grasped, transported and placed |
+| 1: map generation | Map all rooms without help | Complete map, the exploration ended by itself |
+| 2: navigation | Localize from an unknown pose, find both stations and drive to them | Both found and reached, poses saved |
+| 3: pick and place | Carry cube 63 and then cube 582 to the place station | Both grasped, carried and placed |
 
----
+- [Task 1: map generation](#task-1-map-generation)
+- [Task 2: localization and station discovery](#task-2-localization-and-station-discovery)
+- [Task 3: pick and place](#task-3-pick-and-place)
+- [Requirements](#requirements)
+- [Run times](#run-times)
 
-## Task 1 — Map generation
+The pictures of Task 2 show the launch file at work. For those of Tasks 1 and 3 the same nodes
+were started from separate terminals.
 
-### Exploration terminates on its own
+## Task 1: map generation
 
-`explore_lite` traversed every frontier and stopped without intervention — the
-`All frontiers traversed/tried out, stopping.` warning is the completion signal, not a
-failure.
+### The exploration ends by itself
 
-![explore_lite reports all frontiers traversed](images/task1_exploration_complete.png)
+`explore_lite` drove to every frontier and stopped. The warning
+`All frontiers traversed/tried out, stopping.` is its normal end and not an error.
 
-### Map quality
+![Log of explore_lite with the message that all frontiers are traversed](images/task1_exploration_complete.png)
 
-The generated occupancy grid against the Gazebo ground truth. Walls, doorways and the
-furniture footprints line up; the inflation layer (cyan) and the AMCL particle cloud
-(green) are shown in RViz.
+### Map and world
 
-![RViz map next to the Gazebo world](images/task1_map_vs_world.png)
+Walls, doorways and the feet of the furniture are where they are in Gazebo. The picture was
+taken while the map was used for navigation: the coloured bands along the walls are the costmap,
+the green arrows are the particles of AMCL.
 
-### Final saved map
+![RViz with the map, next to the same rooms in Gazebo](images/task1_map_vs_world.png)
 
-Complete coverage of the scenario including the far room and both corridors. Saved at
-5 cm/cell with origin `[-3.49, -8.24, 0]` to [`../maps/map.pgm`](../maps/map.pgm) and
-[`../maps/map.yaml`](../maps/map.yaml).
+### The saved map
 
-![Final SLAM map](images/task1_slam_map.png)
+The map covers all rooms and both corridors, with cells of 5 cm and the origin
+`[-3.49, -8.24, 0]`. The files are [`map.pgm`](../maps/map.pgm) and
+[`map.yaml`](../maps/map.yaml). In this picture AMCL is still localizing the robot, so its
+particles lie in several groups.
 
----
+![The whole map in RViz, with the costmap and the particles of AMCL](images/task1_slam_map.png)
 
-## Task 2 — Localization and station discovery
+## Task 2: localization and station discovery
 
-### Global localization from an unknown pose
+### Start from an unknown pose
 
-The robot is placed at a pose different from the mapping start.
-`/reinitialize_global_localization` scatters a uniform particle distribution — initial
-covariance `x = 6.997, y = 8.927, yaw = 9.842` shows the pose is genuinely unknown.
+The robot starts away from the place where the mapping began.
+`/reinitialize_global_localization` spreads the particles over the whole map. The first
+covariances, 6.9973 for x, 8.9269 for y and 9.8416 for yaw, say that the pose is unknown.
 
-![AMCL initialized with a uniform distribution](images/task2_global_localization.png)
+![Log of AMCL starting with a uniform distribution, next to the robot in Gazebo](images/task2_global_localization.png)
 
 ### Convergence
 
-After the spin-and-nudge routine, covariance collapses to
-`(0.0610, 0.0618, 0.0458)` — inside the `cov_xy < 0.07`, `cov_yaw < 0.15` gate — and the
-node advances to `DISCOVER_PICK`.
+While the robot turns and drives a little, the covariances fall below the limits of 0.07 for x
+and y and 0.15 for yaw. The node goes on to `DISCOVER_PICK`.
 
-![AMCL converged, state DISCOVER_PICK](images/task2_amcl_converged.png)
+![Log with the falling covariances and the change to DISCOVER_PICK](images/task2_amcl_converged.png)
 
-**Measured convergence trace** (from the run above):
+The values from the log of this run, in seconds of real time:
 
 | Time | cov x | cov y | cov yaw |
 |---|---|---|---|
-| t₀ | 6.9973 | 8.9269 | 9.8416 |
-| +146 s | 0.5909 | 0.4527 | 0.0847 |
-| +152 s | 0.3328 | 0.2588 | 0.0657 |
-| +157 s | 0.1779 | 0.1495 | 0.0549 |
-| +165 s | 0.1467 | 0.1289 | 0.0530 |
-| +166 s | **0.0610** | **0.0618** | **0.0458** |
+| 0 s | 6.9973 | 8.9269 | 9.8416 |
+| before 147 s | 0.5909 | 0.4527 | 0.0847 |
+| 147 s | 0.3328 | 0.2588 | 0.0657 |
+| 152 s | 0.1779 | 0.1495 | 0.0549 |
+| 157 s | 0.1467 | 0.1289 | 0.0530 |
+| 166 s | 0.0610 | 0.0618 | 0.0458 |
 
-### Both stations discovered
+### Both stations found
 
-Marker 26 (pick) and marker 238 (place) were both discovered by autonomous patrol and
-their standoff poses reached. The node writes the result to `found_markers.yaml`.
+The search found marker 26 at the pick station and marker 238 at the place station, and the
+robot drove to both.
 
-![Task 2 complete, both stations found](images/task2_complete.png)
+![Log with TASK 2 COMPLETE and the path of the saved file, next to the robot in Gazebo](images/task2_complete.png)
 
-**Discovered poses** — see [`../maps/found_markers.yaml`](../maps/found_markers.yaml):
+The saved poses are the ones in front of the stations, in
+[`found_markers.yaml`](../maps/found_markers.yaml):
 
-| Marker | Role | x | y | qz | qw |
+| Marker | Station | x | y | qz | qw |
 |---|---|---|---|---|---|
-| 26 | pick station | 1.226 | −1.963 | −0.198 | 0.980 |
-| 238 | place station | 1.292 | −7.160 | 0.900 | −0.436 |
+| 26 | pick | 1.226 | −1.963 | −0.198 | 0.980 |
+| 238 | place | 1.292 | −7.160 | 0.900 | −0.436 |
 
----
+## Task 3: pick and place
 
-## Task 3 — Pick and place
+### Cube 63 grasped
 
-### Grasping cube 63
+The arm reaches for the detected cube and goes down by a fixed step, the gripper closes, and the
+Link Attacher joins the cube to it. Then the arm folds for the drive.
 
-Adaptive reach → descend to the detected cube height → gripper closes on the finger
-joints → `AttachLink`. The log shows the full sequence ending in `Cube 63 attached.`
+![Log with Cube 63 attached, next to the robot at the pick station](images/task3_grasp_cube63.png)
 
-![Cube 63 grasped and attached](images/task3_grasp_cube63.png)
+### Reaching for cube 582
 
-### Arm extended over the pick station
+The second round, just as the gripper starts to close. The position of the arm follows from the
+marker on the cube. The cube is still a little way in front of the fingers here. The link is made
+all the same, which is one of the [known limitations](ARCHITECTURE.md#known-limitations).
 
-The end-effector aligned above the cube before descending. Marker-derived pose only — no
-hardcoded arm target.
+![The arm over the pick table with cube 582 in front of the gripper](images/task3_arm_reach.png)
 
-![Arm reaching over the pick station](images/task3_arm_reach.png)
+### At the place station
 
-### Approaching the place station
+The robot in front of the place station, with its arm folded and a cube already on the table.
 
-Navigating to the standoff pose computed from marker 238's normal, arm folded and torso
-lowered for transit.
+![Robot at the place station with one cube on the table](images/task3_place_station.png)
 
-![Approaching the place station](images/task3_place_station.png)
+### Cube 63 placed
 
-### Cube 63 placed, returning for cube 582
+After the release the robot folds its arm, lowers the torso and drives back for cube 582. The
+goal in the log, (1.23, -1.96), is the pose that Task 2 saved for the pick station.
 
-`Cube 63 detached` → arm lift → fold → torso lower → `Moving to next cube: 582` →
-`STATE: GOTO_PICK` → `Navigating to (1.23, -1.96)`. The navigation goal is the pick
-station pose recovered from marker 26, not a literal in the source.
-
-![Cube 63 placed, navigating back to the pick station](images/task3_cube63_placed.png)
+![Log of the way back to the pick station, next to cube 63 on the table](images/task3_cube63_placed.png)
 
 ### Both cubes placed
 
-`Cube 582 detached` → arm lift → fold → torso lower → `✓ All cubes placed successfully!`
-→ `STATE: DONE` → `TASK 3 COMPLETE.`
+![Log with Cube 582 detached and TASK 3 COMPLETE](images/task3_complete.png)
 
-![Task 3 completion log](images/task3_complete.png)
+## Requirements
 
----
+What the project had to fulfil, and how it does:
 
-## Requirement checklist
-
-Against the "General Recommendations" section of the assignment:
-
-| Requirement | Status |
+| Requirement | Fulfilled |
 |---|---|
-| 3 launch files, one per task | ✅ `task1_mapping`, `task2_navigation`, `task3_pick_place` |
-| Standard ROS mechanisms, no topics/services driven as subprocesses inside nodes | ✅ pub/sub, action clients, service clients throughout |
-| Gripper opening/closing clearly visible in simulation | ✅ real `FollowJointTrajectory` on the finger joints, 0.044 ↔ 0.030 m |
-| Reasonable end-effector/cube alignment before Link Attacher | ✅ alignment and descent precede `/ATTACHLINK` |
-| No modification of simulation friction/physics to avoid the plugin | ✅ untouched |
-| No hardcoded pick and place positions | ⚠️ partial — no map coordinates in the source; both station poses and the grasp pose are derived from live ArUco detections, but the release motion at the place station is a fixed joint script plus a 120° base rotation ([details](ARCHITECTURE.md#53-manipulation-sequence)) |
-| Cube order: ID 63 then ID 582 | ✅ `CUBE_SEQUENCE = [63, 582]` |
-| Map alignment verified from a random initial pose | ✅ AMCL covariance gate, trace above |
+| One launch file for each of the three tasks | Yes: `task1_mapping`, `task2_navigation`, `task3_pick_place` |
+| Standard ROS mechanisms, no topics or services through shell commands in the nodes | Yes: topics, actions and services |
+| The gripper visibly opens and closes | Yes: both finger joints move between 0.044 m and 0.030 m |
+| Gripper and cube aligned before the Link Attacher is used | Roughly: the arm follows the detected cube, but the node does not check the distance |
+| Friction and physics of the simulation unchanged | Yes |
+| No hardcoded pick and place positions | Partly: the stations and the grasp come from the markers, the release is a fixed sequence ([details](ARCHITECTURE.md#manipulation)) |
+| Cube 63 first, then cube 582 | Yes |
+| The map fits the world from another start pose | Yes: AMCL converged, see [Convergence](#convergence) |
 
----
+## Run times
 
-## Notes on reproducibility
+Measured on the development machine, where Gazebo ran at 0.4 to 0.8 of real time:
 
-Runtime on the development machine (real-time factor ≈ 0.4–0.8 in Gazebo):
-
-| Task | Wall-clock |
+| Task | Real time |
 |---|---|
-| 1 — mapping | ≈ 8 min (map saver fires at t = 475 s) |
-| 2 — localization and discovery | ≈ 9 min |
-| 3 — pick and place, both cubes | ≈ 12 min |
+| 1: mapping | about 8 min, the map is saved 475 s after the launch |
+| 2: localization and stations | about 9 min |
+| 3: pick and place of both cubes | about 12 min |
 
-Task 2's discovery phase is stochastic — patrol viewpoints are sampled from the
-occupancy grid — so run-to-run timing varies. AMCL convergence itself was consistent
-across runs.
+The search in Task 2 draws its viewpoints at random, so its time varies from run to run. AMCL
+converged in every run.

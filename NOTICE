@@ -1,4 +1,4 @@
-TIAGo — Autonomous Mapping, Navigation and Pick & Place
+TIAGo: autonomous mapping, navigation and pick and place
 Copyright 2025 Group 26, M.Sc. Automation Engineering, University of Bologna
 
 Licensed under the Apache License, Version 2.0. See the LICENSE file.
@@ -18,11 +18,7 @@ under the Apache License 2.0 and remain the copyright of their original authors.
   tiago_exam/launch/tiago_exam.launch.py
   tiago_exam/launch/tiago_spawn.launch.py
       Simulation bringup and robot spawn, supplied with the exam project by the
-      course instructor. Included because the task launch files include them.
-
-  tiago_exam/config/tiago.rviz
-  tiago_exam/config/wbc.rviz
-      RViz configurations from the upstream TIAGo packages.
+      course instructor. Included because the task launch files start them.
 
   tiago_exam/CMakeLists.txt
   tiago_exam/package.xml
@@ -35,22 +31,19 @@ ORIGINAL WORK BY GROUP 26
 
   tiago_exam/scripts/task2_navigator.py
   tiago_exam/scripts/task3_pick_place.py
+  tiago_exam/launch/navigation.launch.py
   tiago_exam/launch/task1_mapping.launch.py
   tiago_exam/launch/task2_navigation.launch.py
   tiago_exam/launch/task3_pick_place.launch.py
-  tiago_exam/config/aruco_params_26.yaml
-  tiago_exam/config/aruco_params_238.yaml
-  maps/  ·  docs/
+  maps/
+  docs/
+  tests/
 
 --------------------------------------------------------------------------------
-NOT INCLUDED
+PROJECTS THAT THIS WORK DEPENDS ON
 --------------------------------------------------------------------------------
 
-The course assignment specification, lecture material and the group-specific
-Gazebo world file are the property of the course instructor and are not
-redistributed in this repository.
-
-Upstream projects this work depends on but does not vendor:
+They are not part of this repository.
 
   aruco_ros            https://github.com/pal-robotics/aruco_ros
   m-explore-ros2       https://github.com/robo-friends/m-explore-ros2

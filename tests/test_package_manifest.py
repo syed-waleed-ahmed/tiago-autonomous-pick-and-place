@@ -1,6 +1,7 @@
-"""Every ROS package that the launch files and nodes use is declared in package.xml."""
+"""package.xml declares every ROS package in use, and ROS can start the installed scripts."""
 
 import ast
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -12,7 +13,7 @@ PACKAGE_OF = {'PyKDL': 'python_orocos_kdl', 'numpy': 'python3-numpy', 'yaml': 'p
 
 
 def packages_used(tree):
-    """Names in package lookups, in Node(package=...), in 'ros2 run' and in imports."""
+    """Names in package lookups, Node(package=...), 'ros2 run', lists of packages and imports."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             if getattr(node.func, 'id', None) in LOOKUPS:
@@ -20,6 +21,8 @@ def packages_used(tree):
             for keyword in node.keywords:
                 if keyword.arg == 'package':
                     yield keyword.value.value
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'packages':
+            yield from ast.literal_eval(node.value)
         elif isinstance(node, ast.List):
             words = [getattr(item, 'value', None) for item in node.elts[:3]]
             if words[:2] in (['ros2', 'run'], ['ros2', 'launch']):
@@ -42,3 +45,12 @@ def test_the_manifest_declares_every_package_in_use():
         if used - declared:
             undeclared[path.name] = sorted(used - declared)
     assert undeclared == {}
+
+
+def test_the_scripts_are_executable():
+    # 'colcon build --symlink-install' links to these files, and ROS only starts a node whose
+    # file is executable. Git knows the mode on every system, Windows does not.
+    listing = subprocess.run(['git', 'ls-files', '--stage', 'scripts'], cwd=PACKAGE,
+                             capture_output=True, text=True, check=True).stdout.splitlines()
+    assert listing
+    assert [line for line in listing if not line.startswith('100755')] == []

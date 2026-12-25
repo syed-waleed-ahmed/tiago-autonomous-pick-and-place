@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""
-Task 2: ArUco Navigator.
-Localizes from a random start pose, autonomously discovers the pick
-(ID 26) and place (ID 238) ArUco markers, and navigates to a safe
-standoff position in front of each.
+"""Task 2: find the pick station and the place station and drive to both.
+
+The robot starts at an unknown pose. It localizes itself with AMCL, searches the map for
+the ArUco markers of the stations (ID 26 for pick, ID 238 for place) and drives to a pose
+in front of each one. Task 3 reads the two poses from ~/tiago_ws/found_markers.yaml.
 """
 
 import math
+import os
 import random
 import subprocess
 import time
-from threading import Lock
+from collections import deque
 
 import numpy as np
 import PyKDL as kdl
+import yaml
 
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
 
+from action_msgs.msg import GoalStatus
 from aruco_msgs.msg import MarkerArray
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
@@ -30,8 +35,6 @@ from sensor_msgs.msg import LaserScan
 from std_srvs.srv import Empty
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
-from tf2_ros import Buffer, TransformListener
-
 
 def kdl_from_msg(translation, rotation) -> kdl.Frame:
     return kdl.Frame(
@@ -39,121 +42,169 @@ def kdl_from_msg(translation, rotation) -> kdl.Frame:
         kdl.Vector(translation.x, translation.y, translation.z))
 
 
-def kdl_to_pose_stamped(frame: kdl.Frame, parent_frame: str, stamp) -> PoseStamped:
-    ps = PoseStamped()
-    ps.header.frame_id = parent_frame
-    ps.header.stamp = stamp
-    ps.pose.position.x = frame.p.x()
-    ps.pose.position.y = frame.p.y()
-    ps.pose.position.z = frame.p.z()
+def kdl_to_map_pose(frame: kdl.Frame) -> PoseStamped:
+    pose = PoseStamped()
+    pose.header.frame_id = 'map'
+    pose.pose.position.x = frame.p.x()
+    pose.pose.position.y = frame.p.y()
+    pose.pose.position.z = frame.p.z()
     qx, qy, qz, qw = frame.M.GetQuaternion()
-    ps.pose.orientation.x = qx
-    ps.pose.orientation.y = qy
-    ps.pose.orientation.z = qz
-    ps.pose.orientation.w = qw
-    return ps
+    pose.pose.orientation.x = qx
+    pose.pose.orientation.y = qy
+    pose.pose.orientation.z = qz
+    pose.pose.orientation.w = qw
+    return pose
+
+
+def grow(cells: np.ndarray, distance: int) -> np.ndarray:
+    """Mark every cell that is within ``distance`` rows and columns of a marked one.
+
+    Everything outside the grid counts as marked.
+    """
+    grown = np.pad(cells, distance, mode='constant', constant_values=True)
+    for axis in (0, 1):
+        grown = np.logical_or.reduce(
+            [np.roll(grown, shift, axis) for shift in range(-distance, distance + 1)])
+    return grown[distance:-distance, distance:-distance]
+
+
+def is_clear_of(point, others, distance: float) -> bool:
+    return all(math.hypot(point[0] - x, point[1] - y) >= distance for x, y in others)
 
 
 class ArucoNavigator(Node):
 
-    # Target and detection parameters
     PICK_ID = 26
     PLACE_ID = 238
-    APPROACH_DIST = 0.6
+    # The marker that each state is about, and the state that follows.
+    TARGET_ID = {'DISCOVER_PICK': PICK_ID, 'GOTO_PICK': PICK_ID,
+                 'DISCOVER_PLACE': PLACE_ID, 'GOTO_PLACE': PLACE_ID}
+    NEXT_STATE = {'DISCOVER_PICK': 'GOTO_PICK', 'GOTO_PICK': 'DISCOVER_PLACE',
+                  'DISCOVER_PLACE': 'GOTO_PLACE', 'GOTO_PLACE': 'DONE'}
+    STATION_NAME = {PICK_ID: 'pick', PLACE_ID: 'place'}
+
+    # Which detections count, and how close to a marker the robot stops
     MARKER_MIN_RANGE = 0.3
     MARKER_MAX_RANGE = 6.0
     MARKER_MIN_HEIGHT = 0.0
     MARKER_MAX_HEIGHT = 2.2
     CONSISTENCY_RADIUS = 0.5
     CONSISTENCY_COUNT = 3
+    APPROACH_DIST = 0.6
+    CLOSE_ENOUGH_DIST = 1.20
 
-    # Search / patrol
+    # Search
     SEARCH_SPEED = 0.25
     DISCOVER_SPIN = (2 * math.pi / SEARCH_SPEED) * 1.15
+    SCAN_PAN = {'left': 0.4, 'right': -0.8}
+    SCAN_HOLD = 1.5
     PATROL_COUNT = 8
-    WALL_CLEARANCE_M = 0.8
     PATROL_MIN_SPACING = 2.0
+    PATROL_REVISIT_SPACING = 1.5
     PATROL_MAX_ATTEMPTS = 400
+    WALL_CLEARANCE_M = 0.8
+    MAP_MARGIN_M = 0.8
 
-    # Localization - strict convergence
+    # Localization
     AMCL_COV_XY = 0.07
     AMCL_COV_YAW = 0.15
     LOCALIZE_SPIN_SPEED = 0.4
-    LOCALIZE_MIN_ROTATIONS = 2.5
-    LOCALIZE_MAX_DURATION = 150.0
-    LOCALIZE_RETRIGGER_EVERY = 40.0
     LOCALIZE_NUDGE_SPEED = 0.15
     LOCALIZE_NUDGE_DURATION = 1.5
+    LOCALIZE_MAX_DURATION = 150.0
+    # AMCL starts again from everywhere if, from one check to the next, the sum of the
+    # covariances has not fallen below this share of its value.
+    LOCALIZE_IMPROVEMENT = 0.7
+    LOCALIZE_CHECK_EVERY = 40.0
+    LOCALIZE_CHECK_AFTER_ROTATIONS = 2.5
 
-    # Head pitch
+    # Joint positions
+    ARM_JOINTS = ['arm_1_joint', 'arm_2_joint', 'arm_3_joint', 'arm_4_joint',
+                  'arm_5_joint', 'arm_6_joint', 'arm_7_joint']
+    ARM_FOLD = [2.6, -1.5, 0.6, 2.0, 1.2, -1.39, 2.0]
+    HEAD_JOINTS = ['head_1_joint', 'head_2_joint']
     HEAD_PITCH_NAV = -0.35
     HEAD_PITCH_SEARCH = -0.05
 
-    # Safety
+    # Reaction to obstacles
+    SCAN_MAX_RANGE = 10.0
     SAFE_DIST = 0.40
     FRONT_CONE_DEG = 32.0
+    REAR_CONE_DEG = 40.0
     EMERGENCY_DEBOUNCE = 3
+    MAX_CONSECUTIVE_EMERGENCIES = 3
+    BACKUP_SPEED = 0.15
     BACKUP_DURATION = 1.2
-    ESCAPE_REAR_CLEAR_MIN = 0.50
+    RECOVERY_ROTATE_SPEED = 0.5
+    RECOVERY_ROTATE_DURATION = 3.0
+    ESCAPE_CLEAR_MIN = 0.50
+    ESCAPE_SECTOR_COUNT = 12
     ESCAPE_ROTATE_SPEED = 0.6
+    ESCAPE_MAX_ROTATE_DURATION = 4.0
     ESCAPE_FORWARD_SPEED = 0.15
     ESCAPE_FORWARD_DURATION = 1.0
-    ESCAPE_SECTOR_COUNT = 12
-    ESCAPE_MAX_ROTATE_DURATION = 4.0
     DANGER_ZONE_CLEARANCE = 1.5
-    MAX_CONSECUTIVE_EMERGENCIES = 3
-    RECOVERY_ROTATE_DURATION = 3.0
-    CLOSE_ENOUGH_DIST = 1.20
+    DANGER_ZONE_COUNT = 20
 
     def __init__(self):
         super().__init__('aruco_navigator')
 
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.lock = Lock()
+        self.state = 'INIT'
+        self._steps = {
+            'INIT': self._prepare,
+            'LOCALIZE': self._localize,
+            'DISCOVER_PICK': self._discover,
+            'GOTO_PICK': self._go_to_station,
+            'DISCOVER_PLACE': self._discover,
+            'GOTO_PLACE': self._go_to_station,
+            'DONE': self._finish,
+        }
 
+        # Stations
         self.approach_poses = {}
         self.marker_frames = {}
-        self.detection_history = {}
+        self.sightings = {marker_id: deque(maxlen=self.CONSISTENCY_COUNT)
+                          for marker_id in self.STATION_NAME}
+
+        # Search. The robot turns on the spot unless a scan of the head is under way.
         self.latest_map = None
-        self.map_bounds = None
         self.patrol_targets = []
         self.patrol_index = 0
-        self._visited_patrol_points = []
-
-        self.state = 'INIT'
-        self.busy = False
-        self.head_mode = None
-        self.arm_folded = False
-        self.localize_triggered = False
-        self.amcl_converged = False
         self.spin_started_at = None
+        self._visited_patrol_points = []
+        self._danger_zones = []
+        self._scan_side = None
+        self._scan_started_at = None
+
+        # Localization
+        self.amcl_cov = None
+        self.amcl_converged = False
+        self._last_amcl_xy = None
+        self._localize_started_at = None
+        self._last_localize_tick = None
+        self._last_check_at = 0.0
+        self._cov_at_last_check = None
+        self._rotation_accumulated = 0.0
+        self._rotations_done = 0
+        self._nudge_until = None
+        self._nudge_direction = 1
+
+        # Goals and motions under way
+        self.busy = False
         self.current_goal_id = None
         self._current_goal_handle = None
-        self.amcl_cov = None
+        self._motion_pending = False
+        self.arm_folded = False
+        self.head_mode = None
 
-        self.rotation_accumulated = 0.0
-        self._last_localize_tick = None
-        self._last_retrigger_at = 0.0
-        self._cov_at_last_check = None
-        self._localize_rotations_done = 0
-        self._localize_nudge_until = None
-        self._localize_nudge_dir = 1
-        self._localize_phase_start = None
-
+        # Obstacles
         self.emergency = False
         self._obstacle_hits = 0
         self._consecutive_emergencies = 0
-        self._nav_active_goal_ids = ('pick', 'place', 'patrol')
         self._last_scan = None
-        self._last_amcl_xy = None
-        self._danger_zones = []
-        self._pending_action = None
 
-        # Scanning state: 0=idle/patrol, 1=scanning_left, 2=scanning_right
-        self._scan_phase = 0
-        self._scan_start_time = None
-
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.cmd_vel_pub = self.create_publisher(
             Twist, '/mobile_base_controller/cmd_vel_unstamped', 10)
 
@@ -161,25 +212,20 @@ class ArucoNavigator(Node):
             depth=1,
             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
             reliability=QoSReliabilityPolicy.RELIABLE)
-
         self.create_subscription(OccupancyGrid, '/map', self._on_map, map_qos)
-        self.create_subscription(MarkerArray, '/aruco_station/markers',
-                                 self._on_markers, 10)
-        self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose',
-                                 self._on_amcl, 10)
+        self.create_subscription(MarkerArray, '/aruco_station/markers', self._on_markers, 10)
+        self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._on_amcl, 10)
         self.create_subscription(LaserScan, '/scan_raw', self._on_scan, 10)
 
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
-        self.head_client = ActionClient(self, FollowJointTrajectory,
-                                        'head_controller/follow_joint_trajectory')
-        self.arm_client = ActionClient(self, FollowJointTrajectory,
-                                       'arm_controller/follow_joint_trajectory')
-        self.relocalize_cli = self.create_client(
-            Empty, '/reinitialize_global_localization')
+        self.head_client = ActionClient(
+            self, FollowJointTrajectory, 'head_controller/follow_joint_trajectory')
+        self.arm_client = ActionClient(
+            self, FollowJointTrajectory, 'arm_controller/follow_joint_trajectory')
+        self.relocalize_client = self.create_client(Empty, '/reinitialize_global_localization')
 
         self.declare_parameter('head_pitch_nav', self.HEAD_PITCH_NAV)
         self.declare_parameter('head_pitch_search', self.HEAD_PITCH_SEARCH)
-
         self.declare_parameter('test_teleport', False)
         self.declare_parameter('test_teleport_x', 0.0)
         self.declare_parameter('test_teleport_y', 0.0)
@@ -189,30 +235,551 @@ class ArucoNavigator(Node):
 
         self._main_timer = self.create_timer(0.5, self._tick)
         self.get_logger().info(
-            f'ArUco navigator ready. Seeking pick={self.PICK_ID}, '
-            f'place={self.PLACE_ID}.')
+            f'ArUco navigator ready. Seeking pick={self.PICK_ID}, place={self.PLACE_ID}.')
 
-    def _pitch_nav(self) -> float:
-        return float(self.get_parameter('head_pitch_nav').value)
+    # State machine
 
-    def _pitch_search(self) -> float:
-        return float(self.get_parameter('head_pitch_search').value)
-
-    def _scan_head(self, pan, pitch, mode):
-        """Move head to a specific pan (horizontal) and pitch (vertical) angle."""
-        if not self.head_client.wait_for_server(timeout_sec=1.0):
+    def _tick(self):
+        """Do one step of the current state, unless something else comes first."""
+        if self.emergency:
+            self._handle_emergency()
             return
+
+        target_id = self.TARGET_ID.get(self.state)
+        if (self.busy and self.current_goal_id == 'patrol'
+                and target_id in self.approach_poses):
+            self._cancel_goal()
+            return
+        if self.state in ('GOTO_PICK', 'GOTO_PLACE') and self._stop_if_close_to(target_id):
+            return
+        if self.busy or self._motion_pending:
+            return
+
+        self._steps[self.state]()
+
+    def _prepare(self):
+        self._maybe_test_teleport()
+        if not self.nav_client.wait_for_server(timeout_sec=0.5):
+            return
+        if not self.arm_folded:
+            self._start_motion(self.arm_client, self.ARM_JOINTS, self.ARM_FOLD, 5,
+                               self._on_arm_folded)
+            return
+        if not self._bring_head_to('nav'):
+            return
+
+        self._trigger_localization()
+        self._enter('LOCALIZE')
+        self._localize_started_at = self.get_clock().now()
+        self._last_localize_tick = time.time()
+        self.get_logger().info('State: LOCALIZE')
+
+    def _localize(self):
+        """Turn on the spot until AMCL has converged, or for LOCALIZE_MAX_DURATION at most."""
+        elapsed = self._seconds_since(self.spin_started_at)
+        timed_out = (self._seconds_since(self._localize_started_at)
+                     >= self.LOCALIZE_MAX_DURATION)
+        if self.amcl_converged or timed_out:
+            self._stop()
+            if not self.amcl_converged:
+                self.get_logger().warn(
+                    f'AMCL not converged after {self.LOCALIZE_MAX_DURATION:.0f}s, '
+                    f'proceeding anyway.')
+            self._enter('DISCOVER_PICK')
+            self._build_patrol()
+            self._announce(f'State: DISCOVER_PICK (marker {self.PICK_ID})')
+            return
+
+        if (self._rotation_accumulated >= self.LOCALIZE_CHECK_AFTER_ROTATIONS * 2 * math.pi
+                and elapsed - self._last_check_at >= self.LOCALIZE_CHECK_EVERY):
+            self._last_check_at = elapsed
+            self._retrigger_localization_if_stagnant()
+        self._turn_and_nudge()
+
+    def _discover(self):
+        """Search for the station of this state until its marker is confirmed."""
+        if self.TARGET_ID[self.state] not in self.approach_poses:
+            self._search_step()
+            return
+        self._stop()
+        self._scan_side = None
+        next_state = self.NEXT_STATE[self.state]
+        self._announce(f'State: {self.state} -> {next_state}')
+        self._enter(next_state)
+
+    def _go_to_station(self):
+        if self._bring_head_to('search'):
+            target_id = self.TARGET_ID[self.state]
+            self._send_goal(self.STATION_NAME[target_id], self.approach_poses[target_id])
+
+    def _finish(self):
+        self._announce('TASK 2 COMPLETE: Both stations found.')
+        self._save_station_poses()
+        self._main_timer.cancel()
+
+    def _stop_if_close_to(self, marker_id: int) -> bool:
+        """End the drive to a station early, once the robot is close enough to its marker."""
+        if self._last_amcl_xy is None:
+            return False
+        marker = self.marker_frames[marker_id].p
+        distance = math.hypot(self._last_amcl_xy[0] - marker.x(),
+                              self._last_amcl_xy[1] - marker.y())
+        if distance > self.CLOSE_ENOUGH_DIST:
+            return False
+
+        next_state = self.NEXT_STATE[self.state]
+        self._announce(f'STATION REACHED: {self.STATION_NAME[marker_id]}',
+                       f'Distance: {distance:.2f}m from marker {marker_id}',
+                       f'State -> {next_state}')
+        if self.busy:
+            self._cancel_goal()
+            self.busy = False
+            self.current_goal_id = None
+        self._enter(next_state)
+        return True
+
+    def _enter(self, state: str):
+        """Change to a state; a search in it starts with a turn on the spot and a new patrol."""
+        self.state = state
+        self.spin_started_at = self.get_clock().now()
+        self.patrol_index = 0
+        self.patrol_targets = []
+
+    # Subscriptions
+
+    def _on_map(self, msg: OccupancyGrid):
+        self.latest_map = msg
+
+    def _on_amcl(self, msg: PoseWithCovarianceStamped):
+        position = msg.pose.pose.position
+        self._last_amcl_xy = (position.x, position.y)
+        self.amcl_cov = tuple(msg.pose.covariance[i] for i in (0, 7, 35))
+        if self.amcl_converged:
+            return
+        cov_x, cov_y, cov_yaw = self.amcl_cov
+        self.get_logger().info(
+            f'AMCL cov x={cov_x:.4f} y={cov_y:.4f} yaw={cov_yaw:.4f}',
+            throttle_duration_sec=2.0)
+        if (cov_x < self.AMCL_COV_XY and cov_y < self.AMCL_COV_XY
+                and cov_yaw < self.AMCL_COV_YAW):
+            self.amcl_converged = True
+            self.get_logger().info(
+                f'AMCL converged. cov=({cov_x:.4f}, {cov_y:.4f}, {cov_yaw:.4f})')
+
+    def _on_scan(self, msg: LaserScan):
+        self._last_scan = msg
+        if not msg.ranges:
+            return
+        blocked = self._sector_min_range(0.0, self.FRONT_CONE_DEG) < self.SAFE_DIST
+        self._obstacle_hits = self._obstacle_hits + 1 if blocked else 0
+        if self._obstacle_hits >= self.EMERGENCY_DEBOUNCE:
+            self.emergency = True
+
+    def _on_markers(self, msg: MarkerArray):
+        if not msg.markers:
+            return
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                'map', msg.header.frame_id, Time(), timeout=Duration(seconds=0.5)).transform
+        except TransformException:
+            return
+        source_in_map = kdl_from_msg(transform.translation, transform.rotation)
+
+        for marker in msg.markers:
+            if marker.id not in self.STATION_NAME or marker.id in self.approach_poses:
+                continue
+            pose = marker.pose.pose
+            distance = math.hypot(pose.position.x, pose.position.y)
+            if (self.MARKER_MIN_RANGE < distance < self.MARKER_MAX_RANGE
+                    and self.MARKER_MIN_HEIGHT < pose.position.z < self.MARKER_MAX_HEIGHT):
+                self._add_sighting(
+                    marker.id, source_in_map * kdl_from_msg(pose.position, pose.orientation))
+
+    def _add_sighting(self, marker_id: int, marker_in_map: kdl.Frame):
+        """Confirm a station once the last few sightings of its marker agree."""
+        x, y = marker_in_map.p.x(), marker_in_map.p.y()
+        sightings = self.sightings[marker_id]
+        sightings.append((x, y))
+        if len(sightings) < self.CONSISTENCY_COUNT:
+            return
+        mean_x, mean_y = (sum(values) / len(values) for values in zip(*sightings))
+        if any(math.hypot(seen_x - mean_x, seen_y - mean_y) > self.CONSISTENCY_RADIUS
+               for seen_x, seen_y in sightings):
+            sightings.clear()
+            return
+
+        self.marker_frames[marker_id] = marker_in_map
+        self.approach_poses[marker_id] = self._compute_approach(marker_in_map)
+        self.get_logger().info(f'Locked marker {marker_id} at ({x:.2f},{y:.2f})')
+
+    def _compute_approach(self, marker: kdl.Frame) -> PoseStamped:
+        """The pose APPROACH_DIST away from the marker on the side of the robot, facing it.
+
+        The normal of the marker gives the direction only while the robot's position is unknown.
+        """
+        if self._last_amcl_xy is not None:
+            dx = self._last_amcl_xy[0] - marker.p.x()
+            dy = self._last_amcl_xy[1] - marker.p.y()
+        else:
+            normal = marker.M * kdl.Vector(0.0, 0.0, 1.0)
+            dx, dy = normal.x(), normal.y()
+        length = math.hypot(dx, dy)
+        dx, dy = (dx / length, dy / length) if length >= 1e-6 else (1.0, 0.0)
+        return kdl_to_map_pose(kdl.Frame(
+            kdl.Rotation.RotZ(math.atan2(-dy, -dx)),
+            kdl.Vector(marker.p.x() + dx * self.APPROACH_DIST,
+                       marker.p.y() + dy * self.APPROACH_DIST, 0.0)))
+
+    # Localization
+
+    def _trigger_localization(self):
+        if self.relocalize_client.wait_for_service(timeout_sec=3.0):
+            self.relocalize_client.call_async(Empty.Request())
+            self.get_logger().info('AMCL global localization triggered.')
+        else:
+            self.get_logger().warn('Global localization service not available.')
+
+    def _retrigger_localization_if_stagnant(self):
+        covariance = sum(self.amcl_cov) if self.amcl_cov is not None else float('inf')
+        previous = self._cov_at_last_check
+        self._cov_at_last_check = covariance
+        if previous is not None and not covariance < previous * self.LOCALIZE_IMPROVEMENT:
+            self.get_logger().warn('Covariance stagnant. Retriggering localization.')
+            self._trigger_localization()
+
+    def _turn_and_nudge(self):
+        """Turn, and after every full turn drive a little, forwards and backwards by turns.
+
+        The nudges tell poses apart that look the same while the robot turns on the spot.
+        """
+        now = time.time()
+        turned = self.LOCALIZE_SPIN_SPEED * (now - self._last_localize_tick)
+        self._last_localize_tick = now
+
+        if self._nudge_until is not None:
+            if now < self._nudge_until:
+                self._publish_velocity(
+                    linear=self._nudge_direction * self.LOCALIZE_NUDGE_SPEED)
+            else:
+                self._nudge_until = None
+                self._stop()
+            return
+
+        self._rotation_accumulated += turned
+        rotations = int(self._rotation_accumulated // (2 * math.pi))
+        if rotations > self._rotations_done:
+            self._rotations_done = rotations
+            self._nudge_direction = 1 if rotations % 2 == 1 else -1
+            self._nudge_until = now + self.LOCALIZE_NUDGE_DURATION
+            self._stop()
+            return
+        self._publish_velocity(angular=self.LOCALIZE_SPIN_SPEED)
+
+    # Search
+
+    def _search_step(self):
+        """Turn on the spot, scan with the head to the left and right, drive to a viewpoint."""
+        if self._scan_side is not None:
+            if self._seconds_since(self._scan_started_at) < self.SCAN_HOLD:
+                return
+            if self._scan_side == 'left':
+                self._scan('right')
+            else:
+                self._scan_side = None
+                self._go_to_next_viewpoint()
+            return
+
+        if self._seconds_since(self.spin_started_at) < self.DISCOVER_SPIN:
+            if self._bring_head_to('search'):
+                self._publish_velocity(angular=self.SEARCH_SPEED)
+            return
+        self._stop()
+        if not self._bring_head_to('nav'):
+            return
+        if not self.patrol_targets:
+            self._build_patrol()
+        if not self.patrol_targets:
+            self.get_logger().warn('No patrol targets. Spinning more.')
+            self.spin_started_at = self.get_clock().now()
+            return
+        self._scan('left')
+
+    def _scan(self, side: str):
+        pan = self.SCAN_PAN[side]
+        self._scan_side = side
+        self._scan_started_at = self.get_clock().now()
+        self.get_logger().info(f'Scanning: {abs(math.degrees(pan)):.0f} degrees {side}')
+        if self.head_client.wait_for_server(timeout_sec=1.0):
+            sent = self.head_client.send_goal_async(self._trajectory_goal(
+                self.HEAD_JOINTS, [pan, self._head_pitch('search')], 1))
+            rclpy.spin_until_future_complete(self, sent, timeout_sec=2.0)
+
+    def _go_to_next_viewpoint(self):
+        self.get_logger().info('Scan complete, moving to the next viewpoint')
+        x, y = self.patrol_targets[self.patrol_index]
+        self.patrol_index = (self.patrol_index + 1) % len(self.patrol_targets)
+        if self.patrol_index == 0:
+            self._build_patrol()
+        self._send_goal('patrol', kdl_to_map_pose(
+            kdl.Frame(kdl.Rotation.Identity(), kdl.Vector(x, y, 0.0))))
+
+    def _build_patrol(self):
+        """Draw the next viewpoints at random from the free cells of the map.
+
+        They keep a distance from each other, from the viewpoints of earlier patrols and from
+        the places where the robot got stuck. If too few cells meet that, the older half of
+        the earlier viewpoints no longer counts, and in the end any free cell will do.
+        """
+        self.patrol_targets = []
+        cells = self._viewpoint_candidates()
+        if len(cells) == 0:
+            return
+        rng = random.Random()
+        chosen = []
+        visited = self._visited_patrol_points
+        self._draw_viewpoints(rng, cells, chosen, visited)
+        if len(visited) > self.PATROL_COUNT:
+            visited = visited[len(visited) // 2:]
+        self._draw_viewpoints(rng, cells, chosen, visited)
+        while len(chosen) < self.PATROL_COUNT:
+            chosen.append(cells[rng.randrange(len(cells))])
+
+        self.patrol_targets = [(float(x), float(y)) for x, y in chosen]
+        self._visited_patrol_points.extend(self.patrol_targets)
+
+    def _draw_viewpoints(self, rng, cells, chosen, visited):
+        """Fill ``chosen`` up to PATROL_COUNT, as far as PATROL_MAX_ATTEMPTS draws allow."""
+        for _ in range(self.PATROL_MAX_ATTEMPTS):
+            if len(chosen) == self.PATROL_COUNT:
+                return
+            cell = cells[rng.randrange(len(cells))]
+            if (is_clear_of(cell, chosen, self.PATROL_MIN_SPACING)
+                    and is_clear_of(cell, visited, self.PATROL_REVISIT_SPACING)
+                    and is_clear_of(cell, self._danger_zones, self.DANGER_ZONE_CLEARANCE)):
+                chosen.append(cell)
+
+    def _viewpoint_candidates(self) -> np.ndarray:
+        """Map coordinates (x, y) of the free cells, if possible of those clear of walls."""
+        if self.latest_map is None:
+            return np.empty((0, 2))
+        info = self.latest_map.info
+        grid = np.array(self.latest_map.data, dtype=np.int8).reshape((info.height, info.width))
+        free = grid == 0
+        if not free.any():
+            return np.empty((0, 2))
+
+        origin = np.array([info.origin.position.x, info.origin.position.y])
+
+        def centres(cells):
+            return origin + (cells[:, ::-1] + 0.5) * info.resolution
+
+        free_cells = np.argwhere(free)
+        clearance = max(1, math.ceil(self.WALL_CLEARANCE_M / info.resolution))
+        clear_cells = np.argwhere(free & ~grow(~free, clearance))
+        points = centres(clear_cells if len(clear_cells) else free_cells)
+
+        lowest = origin + free_cells.min(axis=0)[::-1] * info.resolution + self.MAP_MARGIN_M
+        highest = origin + free_cells.max(axis=0)[::-1] * info.resolution - self.MAP_MARGIN_M
+        inside = np.all((lowest < points) & (points < highest), axis=1)
+        return points[inside] if inside.any() else centres(free_cells)
+
+    # Nav2 goals
+
+    def _send_goal(self, goal_id: str, pose: PoseStamped):
+        pose.header.stamp = self.get_clock().now().to_msg()
+        goal = NavigateToPose.Goal()
+        goal.pose = pose
+        self.busy = True
+        self.current_goal_id = goal_id
+        self.get_logger().info(
+            f'Nav2 goal ({goal_id}): '
+            f'({pose.pose.position.x:.2f}, {pose.pose.position.y:.2f})')
+        self.nav_client.send_goal_async(goal).add_done_callback(self._on_goal_response)
+
+    def _on_goal_response(self, future):
+        goal_handle = future.result()
+        if not goal_handle.accepted:
+            self.busy = False
+            self.spin_started_at = self.get_clock().now()
+            return
+        self._current_goal_handle = goal_handle
+        goal_handle.get_result_async().add_done_callback(self._on_goal_result)
+
+    def _on_goal_result(self, future):
+        status = future.result().status
+        goal_id = self.current_goal_id
+        self.busy = False
+        self.current_goal_id = None
+        self.spin_started_at = self.get_clock().now()
+
+        if status != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().warn(f'Goal "{goal_id}" ended status={status}. Retrying.')
+        elif goal_id == 'place':
+            self.get_logger().info('Place station reached via Nav2.')
+            self._enter('DONE')
+        else:
+            self._consecutive_emergencies = 0
+            if goal_id == 'pick':
+                self.get_logger().info('Pick station reached via Nav2.')
+                self._enter('DISCOVER_PLACE')
+
+    def _cancel_goal(self):
+        if self._current_goal_handle:
+            self._current_goal_handle.cancel_goal_async()
+
+    # Obstacles
+
+    def _handle_emergency(self):
+        """Stop at an obstacle and make room. The state then goes on from there."""
+        self.emergency = False
+        self._obstacle_hits = 0
+        self._consecutive_emergencies += 1
+        if self.busy:
+            self.get_logger().warn('Obstacle detected. Cancelling goal.')
+            self._cancel_goal()
+        else:
+            self.get_logger().warn('Obstacle detected. Recovering.')
+        self._stop()
+
+        escalated = self._consecutive_emergencies >= self.MAX_CONSECUTIVE_EMERGENCIES
+        if escalated:
+            self._consecutive_emergencies = 0
+        if self._sector_min_range(180.0, self.REAR_CONE_DEG) >= self.ESCAPE_CLEAR_MIN:
+            self._back_up(escalated)
+        else:
+            self._escape_forwards(escalated)
+
+        self.busy = False
+        self.current_goal_id = None
+        self.spin_started_at = self.get_clock().now()
+
+    def _back_up(self, escalated: bool):
+        self._rotate(0.0, self.BACKUP_DURATION)  # stand still first
+        self._drive(-self.BACKUP_SPEED, self.BACKUP_DURATION)
+        if escalated:
+            self._rotate(random.choice([1, -1]) * self.RECOVERY_ROTATE_SPEED,
+                         self.RECOVERY_ROTATE_DURATION)
+
+    def _escape_forwards(self, escalated: bool):
+        """Turn towards the sector with the most room and drive a little."""
+        self.get_logger().warn('Wedged. Scanning for clearest heading.')
+        if self._last_amcl_xy is not None:
+            self._danger_zones.append(self._last_amcl_xy)
+            self._danger_zones = self._danger_zones[-self.DANGER_ZONE_COUNT:]
+
+        heading = self._clearest_heading()
+        duration = min(abs(math.radians(heading)) / self.ESCAPE_ROTATE_SPEED,
+                       self.ESCAPE_MAX_ROTATE_DURATION)
+        if escalated:
+            duration *= 1.5
+        self._rotate(math.copysign(self.ESCAPE_ROTATE_SPEED, heading), duration)
+
+        front = self._sector_min_range(0.0, self.FRONT_CONE_DEG)
+        if front >= self.ESCAPE_CLEAR_MIN and self.state != 'LOCALIZE':
+            self._drive(self.ESCAPE_FORWARD_SPEED, self.ESCAPE_FORWARD_DURATION)
+
+    def _clearest_heading(self) -> float:
+        """Middle of the sector with the farthest nearest obstacle, in degrees."""
+        width = 360.0 / self.ESCAPE_SECTOR_COUNT
+        headings = [-180.0 + k * width for k in range(self.ESCAPE_SECTOR_COUNT)]
+        return max(headings, key=lambda heading: self._sector_min_range(heading, width / 2.0))
+
+    def _sector_min_range(self, center_deg: float, half_width_deg: float) -> float:
+        """Distance to the nearest obstacle in a sector of the last laser scan."""
+        nearest = float('inf')
+        scan = self._last_scan
+        center = math.radians(center_deg)
+        half_width = math.radians(half_width_deg)
+        for i, distance in enumerate(scan.ranges):
+            if not scan.range_min < distance < self.SCAN_MAX_RANGE:
+                continue
+            offset = scan.angle_min + i * scan.angle_increment - center
+            if abs(math.atan2(math.sin(offset), math.cos(offset))) <= half_width:
+                nearest = min(nearest, distance)
+        return nearest
+
+    # Motion of the base
+
+    def _publish_velocity(self, linear=0.0, angular=0.0):
+        command = Twist()
+        command.linear.x = linear
+        command.angular.z = angular
+        self.cmd_vel_pub.publish(command)
+
+    def _stop(self):
+        self._publish_velocity()
+
+    def _drive(self, speed: float, duration: float):
+        for _ in range(int(duration * 10)):
+            self._publish_velocity(linear=speed)
+            time.sleep(0.1)
+        self._stop()
+
+    def _rotate(self, speed: float, duration: float):
+        """Turn for the given time, with a ramp at the beginning and at the end."""
+        ramp = min(0.3, duration / 2.0)
+        start = time.time()
+        end = start + duration
+        while (now := time.time()) < end:
+            scale = min(1.0, (now - start) / ramp, (end - now) / ramp)
+            self._publish_velocity(angular=speed * scale)
+            time.sleep(0.1)
+        self._stop()
+
+    # Motion of the joints
+
+    def _head_pitch(self, mode: str) -> float:
+        return float(self.get_parameter(f'head_pitch_{mode}').value)
+
+    def _bring_head_to(self, mode: str) -> bool:
+        """True once the head is in the mode 'nav' or 'search'. Until then it moves there."""
+        if self.head_mode == mode:
+            return True
+        self._start_motion(self.head_client, self.HEAD_JOINTS, [0.0, self._head_pitch(mode)], 2,
+                           lambda: self._on_head_tilted(mode))
+        return False
+
+    def _on_head_tilted(self, mode: str):
+        self.head_mode = mode
+
+    def _on_arm_folded(self):
+        self.arm_folded = True
+
+    def _start_motion(self, client, joints, positions, duration: int, on_end):
+        """Start a motion of some joints. The states wait until ``on_end`` has been called."""
+        if not client.wait_for_server(timeout_sec=1.0):
+            return
+        self._motion_pending = True
+
+        def on_response(future):
+            goal_handle = future.result()
+            if goal_handle.accepted:
+                goal_handle.get_result_async().add_done_callback(on_result)
+            else:
+                self._motion_pending = False
+
+        def on_result(_):
+            self._motion_pending = False
+            on_end()
+
+        goal = self._trajectory_goal(joints, positions, duration)
+        client.send_goal_async(goal).add_done_callback(on_response)
+
+    @staticmethod
+    def _trajectory_goal(joints, positions, duration: int) -> FollowJointTrajectory.Goal:
+        point = JointTrajectoryPoint()
+        point.positions = positions
+        point.time_from_start.sec = duration
         goal = FollowJointTrajectory.Goal()
         goal.trajectory = JointTrajectory()
-        goal.trajectory.joint_names = ['head_1_joint', 'head_2_joint']
-        pt = JointTrajectoryPoint()
-        pt.positions = [pan, pitch]
-        pt.time_from_start.sec = 1
-        goal.trajectory.points.append(pt)
-        fut = self.head_client.send_goal_async(goal)
-        rclpy.spin_until_future_complete(self, fut, timeout_sec=2.0)
+        goal.trajectory.joint_names = joints
+        goal.trajectory.points.append(point)
+        return goal
+
+    # Helpers
 
     def _maybe_test_teleport(self):
+        """Move the robot in Gazebo once, so that a test starts away from the mapping start."""
         if self._did_test_teleport:
             return
         self._did_test_teleport = True
@@ -222,727 +789,33 @@ class ArucoNavigator(Node):
         y = float(self.get_parameter('test_teleport_y').value)
         yaw = float(self.get_parameter('test_teleport_yaw').value)
         model = self.get_parameter('test_teleport_model').value
-        cmd = ['gz', 'model', '-m', model,
-               '-x', str(x), '-y', str(y), '-z', '0.0', '-Y', str(yaw)]
+        command = ['gz', 'model', '-m', model,
+                   '-x', str(x), '-y', str(y), '-z', '0.0', '-Y', str(yaw)]
         try:
-            subprocess.run(cmd, timeout=5.0, check=True,
-                           capture_output=True, text=True)
-        except Exception as e:
-            self.get_logger().error(f'Teleport failed: {e}')
-
-    def _on_map(self, msg: OccupancyGrid):
-        self.latest_map = msg
-        res = msg.info.resolution
-        ox = msg.info.origin.position.x
-        oy = msg.info.origin.position.y
-        w, h = msg.info.width, msg.info.height
-        data = np.array(msg.data, dtype=np.int8).reshape((h, w))
-        free = np.argwhere(data == 0)
-        if free.size > 0:
-            rmin, cmin = free.min(axis=0)
-            rmax, cmax = free.max(axis=0)
-            margin = 0.8
-            self.map_bounds = (
-                ox + cmin * res + margin,
-                ox + cmax * res - margin,
-                oy + rmin * res + margin,
-                oy + rmax * res - margin,
-            )
-
-    def _on_amcl(self, msg: PoseWithCovarianceStamped):
-        c = msg.pose.covariance
-        self.amcl_cov = (c[0], c[7], c[35])
-        self._last_amcl_xy = (msg.pose.pose.position.x,
-                              msg.pose.pose.position.y)
-        if not self.amcl_converged:
-            cx, cy, cyaw = self.amcl_cov
-            self.get_logger().info(
-                f'AMCL cov x={cx:.4f} y={cy:.4f} yaw={cyaw:.4f}',
-                throttle_duration_sec=2.0)
-            if cx < self.AMCL_COV_XY and cy < self.AMCL_COV_XY \
-                    and cyaw < self.AMCL_COV_YAW:
-                self.amcl_converged = True
-                self.get_logger().info(
-                    f'AMCL converged. cov=({cx:.4f}, {cy:.4f}, {cyaw:.4f})')
-
-    def _on_scan(self, msg: LaserScan):
-        self._last_scan = msg
-        n = len(msg.ranges)
-        if n == 0:
-            return
-        half_cone = math.radians(self.FRONT_CONE_DEG)
-        close = False
-        for i in range(n):
-            r = msg.ranges[i]
-            if not (msg.range_min < r < 10.0):
-                continue
-            angle = msg.angle_min + i * msg.angle_increment
-            if abs(angle) <= half_cone and r < self.SAFE_DIST:
-                close = True
-                break
-
-        self._obstacle_hits = self._obstacle_hits + 1 if close else 0
-        if self._obstacle_hits >= self.EMERGENCY_DEBOUNCE:
-            self.emergency = True
-
-    def _on_markers(self, msg: MarkerArray):
-        if not msg.markers:
-            return
-        src_frame = msg.header.frame_id
-        try:
-            tf_map = self.tf_buffer.lookup_transform(
-                'map', src_frame, rclpy.time.Time(),
-                timeout=Duration(seconds=0.5))
-        except Exception:
-            return
-
-        f_map_src = kdl_from_msg(tf_map.transform.translation,
-                                 tf_map.transform.rotation)
-
-        with self.lock:
-            for m in msg.markers:
-                if m.id not in (self.PICK_ID, self.PLACE_ID):
-                    continue
-                if m.id in self.approach_poses:
-                    continue
-
-                px = m.pose.pose.position.x
-                py = m.pose.pose.position.y
-                pz = m.pose.pose.position.z
-
-                planar_range = math.hypot(px, py)
-                if not (self.MARKER_MIN_RANGE < planar_range < self.MARKER_MAX_RANGE):
-                    continue
-                if not (self.MARKER_MIN_HEIGHT < pz < self.MARKER_MAX_HEIGHT):
-                    continue
-
-                f_marker = kdl_from_msg(m.pose.pose.position, m.pose.pose.orientation)
-                f_in_map = f_map_src * f_marker
-                mx, my = f_in_map.p.x(), f_in_map.p.y()
-
-                hist = self.detection_history.setdefault(m.id, [])
-                hist.append((mx, my))
-                if len(hist) > self.CONSISTENCY_COUNT:
-                    hist.pop(0)
-                if len(hist) < self.CONSISTENCY_COUNT:
-                    continue
-
-                avg_x = sum(p[0] for p in hist) / len(hist)
-                avg_y = sum(p[1] for p in hist) / len(hist)
-                if any(math.hypot(p[0]-avg_x, p[1]-avg_y) > self.CONSISTENCY_RADIUS
-                       for p in hist):
-                    hist.clear()
-                    continue
-
-                self.marker_frames[m.id] = f_in_map
-                self.approach_poses[m.id] = self._compute_approach(
-                    f_in_map, viewer_xy=self._last_amcl_xy)
-                self.get_logger().info(
-                    f'Locked marker {m.id} at ({mx:.2f},{my:.2f})')
-
-    def _compute_approach(self, marker_frame: kdl.Frame, extra_dist=0.0,
-                          viewer_xy=None) -> PoseStamped:
-        if viewer_xy is not None:
-            dx = viewer_xy[0] - marker_frame.p.x()
-            dy = viewer_xy[1] - marker_frame.p.y()
-            n = math.hypot(dx, dy)
-            ox, oy = (1.0, 0.0) if n < 1e-6 else (dx / n, dy / n)
-        else:
-            outward = marker_frame.M * kdl.Vector(0.0, 0.0, 1.0)
-            ox, oy = outward.x(), outward.y()
-            n = math.hypot(ox, oy)
-            if n >= 1e-6:
-                ox, oy = ox / n, oy / n
-            else:
-                ox, oy = 1.0, 0.0
-        dist = self.APPROACH_DIST + extra_dist
-        gx = marker_frame.p.x() + ox * dist
-        gy = marker_frame.p.y() + oy * dist
-        yaw = math.atan2(-oy, -ox)
-        approach = kdl.Frame(kdl.Rotation.RotZ(yaw), kdl.Vector(gx, gy, 0.0))
-        return kdl_to_pose_stamped(approach, 'map', self.get_clock().now().to_msg())
-
-    def _check_close_enough(self, target_id, station_name, next_state) -> bool:
-        if target_id not in self.marker_frames or self._last_amcl_xy is None:
-            return False
-        mf = self.marker_frames[target_id]
-        dist = math.hypot(self._last_amcl_xy[0] - mf.p.x(),
-                          self._last_amcl_xy[1] - mf.p.y())
-        if dist > self.CLOSE_ENOUGH_DIST:
-            return False
-
-        # Clear state transition banner
-        self.get_logger().info('==================================================')
-        self.get_logger().info(f'STATION REACHED: {station_name}')
-        self.get_logger().info(f'Distance: {dist:.2f}m from marker {target_id}')
-        self.get_logger().info(f'State -> {next_state}')
-        self.get_logger().info('==================================================')
-
-        if self.busy:
-            self._cancel_goal()
-            self.busy = False
-            self.current_goal_id = None
-        self.state = next_state
-        self.spin_started_at = self.get_clock().now()
-        return True
-
-    def _tick(self):
-        if self.emergency:
-            self.emergency = False
-            self._obstacle_hits = 0
-            self._consecutive_emergencies += 1
-
-            if self.busy and self.current_goal_id in self._nav_active_goal_ids:
-                self.get_logger().warn('Obstacle detected. Cancelling goal.')
-                self._cancel_goal()
-            else:
-                self.get_logger().warn('Obstacle detected. Recovering.')
-
-            self._stop()
-
-            escalated = self._consecutive_emergencies >= self.MAX_CONSECUTIVE_EMERGENCIES
-            if escalated:
-                self._consecutive_emergencies = 0
-            self._recover_from_obstacle(escalated)
-
-            self.busy = False
-            self.current_goal_id = None
-            self.spin_started_at = self.get_clock().now()
-            return
-
-        if self.busy and self.current_goal_id == 'patrol':
-            target_id = (self.PICK_ID if self.state == 'DISCOVER_PICK'
-                         else self.PLACE_ID)
-            if target_id in self.approach_poses:
-                self._cancel_goal()
-                return
-
-        if self.state == 'GOTO_PICK':
-            if self._check_close_enough(self.PICK_ID, 'Pick station',
-                                        'DISCOVER_PLACE'):
-                self.patrol_index = 0
-                self.patrol_targets = []
-                return
-        elif self.state == 'GOTO_PLACE':
-            if self._check_close_enough(self.PLACE_ID, 'Place station', 'DONE'):
-                return
-
-        if self.busy:
-            return
-
-        if self._pending_action is not None:
-            return
-
-        if self.state == 'INIT':
-            self._maybe_test_teleport()
-            if not self.nav_client.wait_for_server(timeout_sec=0.5):
-                return
-            if not self.arm_folded:
-                self._fold_arm()
-                return
-            if self.head_mode != 'nav':
-                self._tilt_head(self._pitch_nav(), 'nav')
-                return
-            self._trigger_localize()
-            self.spin_started_at = self.get_clock().now()
-            self._localize_phase_start = self.get_clock().now()
-            self._last_localize_tick = time.time()
-            self.rotation_accumulated = 0.0
-            self._cov_at_last_check = None
-            self.state = 'LOCALIZE'
-            self.get_logger().info('State: LOCALIZE')
-
-        elif self.state == 'LOCALIZE':
-            elapsed = self._elapsed()
-            localize_elapsed = (
-                (self.get_clock().now() - self._localize_phase_start).nanoseconds * 1e-9
-                if self._localize_phase_start is not None else elapsed)
-            min_rotation_needed = self.LOCALIZE_MIN_ROTATIONS * 2 * math.pi
-
-            if self.amcl_converged:
-                self._stop()
-                self._finish_localize()
-                return
-
-            if localize_elapsed >= self.LOCALIZE_MAX_DURATION:
-                self._stop()
-                self.get_logger().warn(
-                    f'AMCL not converged after {self.LOCALIZE_MAX_DURATION:.0f}s '
-                    f'proceeding anyway.')
-                self._finish_localize()
-                return
-
-            if (self.rotation_accumulated >= min_rotation_needed
-                    and elapsed - self._last_retrigger_at >= self.LOCALIZE_RETRIGGER_EVERY):
-                cov_metric = sum(self.amcl_cov) if self.amcl_cov is not None else float('inf')
-                improved = (self._cov_at_last_check is None
-                            or cov_metric < self._cov_at_last_check * 0.7)
-                self._cov_at_last_check = cov_metric
-                self._last_retrigger_at = elapsed
-
-                if not improved:
-                    self.get_logger().warn('Covariance stagnant. Retriggering localization.')
-                    self.localize_triggered = False
-                    self._trigger_localize()
-
-            self._spin_localize()
-
-        elif self.state == 'DISCOVER_PICK':
-            if self.PICK_ID in self.approach_poses:
-                self._stop()
-                self.state = 'GOTO_PICK'
-                self.get_logger().info('==================================================')
-                self.get_logger().info('State: DISCOVER_PICK -> GOTO_PICK')
-                self.get_logger().info('==================================================')
-                self._scan_phase = 0
-            else:
-                self._discover_step()
-
-        elif self.state == 'GOTO_PICK':
-            if self.head_mode != 'search':
-                self._tilt_head(self._pitch_search(), 'search')
-                return
-            if not self.busy:
-                self.current_goal_id = 'pick'
-                self._send_goal(self.approach_poses[self.PICK_ID])
-
-        elif self.state == 'DISCOVER_PLACE':
-            if self.PLACE_ID in self.approach_poses:
-                self._stop()
-                self.state = 'GOTO_PLACE'
-                self.get_logger().info('==================================================')
-                self.get_logger().info('State: DISCOVER_PLACE -> GOTO_PLACE')
-                self.get_logger().info('==================================================')
-                self._scan_phase = 0
-            else:
-                self._discover_step()
-
-        elif self.state == 'GOTO_PLACE':
-            if self.head_mode != 'search':
-                self._tilt_head(self._pitch_search(), 'search')
-                return
-            if not self.busy:
-                self.current_goal_id = 'place'
-                self._send_goal(self.approach_poses[self.PLACE_ID])
-
-        elif self.state == 'DONE':
-            self.get_logger().info('==================================================')
-            self.get_logger().info('TASK 2 COMPLETE: Both stations found.')
-            self.get_logger().info('==================================================')
-            self._save_yaml()
-            self._main_timer.cancel()
-
-    def _finish_localize(self):
-        self.patrol_index = 0
-        self.spin_started_at = self.get_clock().now()
-        self._build_patrol()
-        self.state = 'DISCOVER_PICK'
-        self.get_logger().info('==================================================')
-        self.get_logger().info(f'State: DISCOVER_PICK (marker {self.PICK_ID})')
-        self.get_logger().info('==================================================')
-
-    def _discover_step(self):
-        if self._scan_phase == 0:
-            # Normal patrol: spin, then stop at a waypoint
-            if self._elapsed() < self.DISCOVER_SPIN:
-                if self.head_mode != 'search':
-                    self._tilt_head(self._pitch_search(), 'search')
-                    return
-                self._spin()
-                return
-            self._stop()
-            if self.head_mode != 'nav':
-                self._tilt_head(self._pitch_nav(), 'nav')
-                return
-            if not self.patrol_targets:
-                self._build_patrol()
-            if not self.patrol_targets:
-                self.get_logger().warn('No patrol targets. Spinning more.')
-                self.spin_started_at = self.get_clock().now()
-                return
-
-            # At waypoint – start left scan (45°)
-            self._scan_phase = 1
-            self._scan_start_time = self.get_clock().now()
-            self.get_logger().info('Scanning: 45 degrees left')
-            self._scan_head(0.4, self._pitch_search(), 'scan_left')
-            return
-
-        elif self._scan_phase == 1:
-            # Left scan done – wait, then move to right scan (90°)
-            elapsed = (self.get_clock().now() - self._scan_start_time).nanoseconds * 1e-9
-            if elapsed < 1.5:
-                return
-            self._scan_phase = 2
-            self._scan_start_time = self.get_clock().now()
-            self.get_logger().info('Scanning: 90 degrees right')
-            self._scan_head(-0.8, self._pitch_search(), 'scan_right')
-            return
-
-        elif self._scan_phase == 2:
-            # Right scan done – wait, then send patrol goal
-            elapsed = (self.get_clock().now() - self._scan_start_time).nanoseconds * 1e-9
-            if elapsed < 1.5:
-                return
-            self._scan_phase = 0
-            self.get_logger().info('Scan complete – moving to next waypoint')
-
-            tx, ty = self.patrol_targets[self.patrol_index]
-            self.patrol_index = (self.patrol_index + 1) % len(self.patrol_targets)
-            if self.patrol_index == 0:
-                self._build_patrol()
-            goal_frame = kdl.Frame(kdl.Rotation.Identity(), kdl.Vector(tx, ty, 0.0))
-            pose = kdl_to_pose_stamped(goal_frame, 'map', self.get_clock().now().to_msg())
-            self.current_goal_id = 'patrol'
-            self._send_goal(pose)
-
-    def _build_patrol(self):
-        if self.latest_map is None:
-            self.patrol_targets = []
-            return
-        grid = self.latest_map
-        res = grid.info.resolution
-        ox = grid.info.origin.position.x
-        oy = grid.info.origin.position.y
-        w, h = grid.info.width, grid.info.height
-        data = np.array(grid.data, dtype=np.int8).reshape((h, w))
-
-        obstacle = data != 0
-        clearance_cells = max(1, int(math.ceil(self.WALL_CLEARANCE_M / res)))
-        pad = clearance_cells
-        padded = np.pad(obstacle, pad, mode='constant', constant_values=True)
-        h_dil = np.zeros_like(padded)
-        for dx in range(-pad, pad + 1):
-            h_dil |= np.roll(padded, dx, axis=1)
-        v_dil = np.zeros_like(h_dil)
-        for dy in range(-pad, pad + 1):
-            v_dil |= np.roll(h_dil, dy, axis=0)
-        dilated_obstacle = v_dil[pad:-pad, pad:-pad]
-
-        free = (data == 0) & (~dilated_obstacle)
-        idx = np.argwhere(free)
-        if idx.size == 0:
-            idx = np.argwhere(data == 0)
-        if idx.size == 0:
-            self.patrol_targets = []
-            return
-
-        pts = []
-        for cell in idx:
-            j, i = cell
-            x = ox + (i + 0.5) * res
-            y = oy + (j + 0.5) * res
-            if self.map_bounds:
-                xmin, xmax, ymin, ymax = self.map_bounds
-                if not (xmin < x < xmax and ymin < y < ymax):
-                    continue
-            pts.append((x, y))
-        if not pts:
-            pts = [(ox + (c[1] + 0.5) * res, oy + (c[0] + 0.5) * res)
-                   for c in np.argwhere(data == 0)]
-
-        arr = np.array(pts)
-        rng = random.Random()
-        VISITED_CLEARANCE = self.PATROL_MIN_SPACING * 0.75
-
-        def _far_enough(cand, others, min_d):
-            return all(math.hypot(cand[0] - c[0], cand[1] - c[1]) >= min_d
-                       for c in others)
-
-        visited = list(self._visited_patrol_points)
-        danger = list(self._danger_zones)
-
-        chosen = []
-        attempts = 0
-        while len(chosen) < self.PATROL_COUNT and attempts < self.PATROL_MAX_ATTEMPTS:
-            attempts += 1
-            cand = arr[rng.randrange(len(arr))]
-            if (_far_enough(cand, chosen, self.PATROL_MIN_SPACING)
-                    and _far_enough(cand, visited, VISITED_CLEARANCE)
-                    and _far_enough(cand, danger, self.DANGER_ZONE_CLEARANCE)):
-                chosen.append(cand)
-
-        if len(chosen) < self.PATROL_COUNT:
-            if len(visited) > self.PATROL_COUNT:
-                visited = visited[len(visited) // 2:]
-            attempts = 0
-            while len(chosen) < self.PATROL_COUNT and attempts < self.PATROL_MAX_ATTEMPTS:
-                attempts += 1
-                cand = arr[rng.randrange(len(arr))]
-                if (_far_enough(cand, chosen, self.PATROL_MIN_SPACING)
-                        and _far_enough(cand, visited, VISITED_CLEARANCE)
-                        and _far_enough(cand, danger, self.DANGER_ZONE_CLEARANCE)):
-                    chosen.append(cand)
-
-        if len(chosen) < self.PATROL_COUNT:
-            while len(chosen) < self.PATROL_COUNT and len(arr) > 0:
-                chosen.append(arr[rng.randrange(len(arr))])
-
-        self.patrol_targets = [(float(p[0]), float(p[1])) for p in chosen]
-        self._visited_patrol_points.extend(self.patrol_targets)
-
-    def _fold_arm(self):
-        if self.arm_folded or self._pending_action is not None:
-            return
-        if not self.arm_client.wait_for_server(timeout_sec=1.0):
-            return
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory = JointTrajectory()
-        goal.trajectory.joint_names = [
-            'arm_1_joint', 'arm_2_joint', 'arm_3_joint', 'arm_4_joint',
-            'arm_5_joint', 'arm_6_joint', 'arm_7_joint']
-        pt = JointTrajectoryPoint()
-        pt.positions = [2.6, -1.5, 0.6, 2.0, 1.2, -1.39, 2.0]
-        pt.time_from_start.sec = 5
-        goal.trajectory.points.append(pt)
-        self._pending_action = 'arm'
-        fut = self.arm_client.send_goal_async(goal)
-        fut.add_done_callback(self._on_arm_goal_response)
-
-    def _on_arm_goal_response(self, future):
-        gh = future.result()
-        if gh is None or not gh.accepted:
-            self._pending_action = None
-            return
-        gh.get_result_async().add_done_callback(self._on_arm_goal_result)
-
-    def _on_arm_goal_result(self, future):
-        self.arm_folded = True
-        self._pending_action = None
-
-    def _tilt_head(self, pitch, mode):
-        if self.head_mode == mode or self._pending_action is not None:
-            return
-        if not self.head_client.wait_for_server(timeout_sec=1.0):
-            return
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory = JointTrajectory()
-        goal.trajectory.joint_names = ['head_1_joint', 'head_2_joint']
-        pt = JointTrajectoryPoint()
-        pt.positions = [0.0, pitch]
-        pt.time_from_start.sec = 2
-        goal.trajectory.points.append(pt)
-        self._pending_action = f'head:{mode}'
-        fut = self.head_client.send_goal_async(goal)
-        fut.add_done_callback(lambda f: self._on_head_goal_response(f, pitch, mode))
-
-    def _on_head_goal_response(self, future, pitch, mode):
-        gh = future.result()
-        if gh is None or not gh.accepted:
-            self._pending_action = None
-            return
-        gh.get_result_async().add_done_callback(
-            lambda f: self._on_head_goal_result(f, pitch, mode))
-
-    def _on_head_goal_result(self, future, pitch, mode):
-        self.head_mode = mode
-        self._pending_action = None
-
-    def _trigger_localize(self):
-        if self.localize_triggered:
-            return
-        if self.relocalize_cli.wait_for_service(timeout_sec=3.0):
-            self.relocalize_cli.call_async(Empty.Request())
-            self.localize_triggered = True
-            self.get_logger().info('AMCL global localization triggered.')
-
-    def _spin_localize(self):
-        now = time.time()
-        dt = (now - self._last_localize_tick) if self._last_localize_tick is not None else 0.0
-        self._last_localize_tick = now
-
-        if self._localize_nudge_until is not None:
-            if now < self._localize_nudge_until:
-                t = Twist()
-                t.linear.x = self._localize_nudge_dir * self.LOCALIZE_NUDGE_SPEED
-                self.cmd_vel_pub.publish(t)
-                return
-            self._localize_nudge_until = None
-            self._stop()
-            return
-
-        self.rotation_accumulated += abs(self.LOCALIZE_SPIN_SPEED) * dt
-        completed = int(self.rotation_accumulated // (2 * math.pi))
-        if completed > self._localize_rotations_done:
-            self._localize_rotations_done = completed
-            self._localize_nudge_dir = 1 if (completed % 2 == 1) else -1
-            self._localize_nudge_until = now + self.LOCALIZE_NUDGE_DURATION
-            self._stop()
-            return
-
-        t = Twist()
-        t.angular.z = self.LOCALIZE_SPIN_SPEED
-        self.cmd_vel_pub.publish(t)
-
-    def _send_goal(self, pose: PoseStamped):
-        goal_msg = NavigateToPose.Goal()
-        pose.header.stamp = self.get_clock().now().to_msg()
-        goal_msg.pose = pose
-        self.busy = True
-        self.get_logger().info(
-            f'Nav2 goal ({self.current_goal_id}): '
-            f'({pose.pose.position.x:.2f}, {pose.pose.position.y:.2f})')
-        fut = self.nav_client.send_goal_async(goal_msg)
-        fut.add_done_callback(self._on_goal_response)
-
-    def _on_goal_response(self, future):
-        gh = future.result()
-        if gh is None or not gh.accepted:
-            self.busy = False
-            self.spin_started_at = self.get_clock().now()
-            return
-        self._current_goal_handle = gh
-        gh.get_result_async().add_done_callback(self._on_goal_result)
-
-    def _cancel_goal(self):
-        if self._current_goal_handle:
-            self._current_goal_handle.cancel_goal_async()
-
-    def _on_goal_result(self, future):
-        self.busy = False
-        status = future.result().status
-        gid = self.current_goal_id
-        self.current_goal_id = None
-
-        if gid == 'pick' and status == 4:
-            self.get_logger().info('Pick station reached via Nav2.')
-            self._consecutive_emergencies = 0
-            self.spin_started_at = self.get_clock().now()
-            self.patrol_index = 0
-            self.patrol_targets = []
-            self.state = 'DISCOVER_PLACE'
-
-        elif gid == 'place' and status == 4:
-            self.get_logger().info('Place station reached via Nav2.')
-            self.state = 'DONE'
-
-        elif status == 4:
-            self._consecutive_emergencies = 0
-            self.spin_started_at = self.get_clock().now()
-
-        else:
-            self.get_logger().warn(f'Goal "{gid}" ended status={status}. Retrying.')
-            self.spin_started_at = self.get_clock().now()
-
-    def _spin(self):
-        t = Twist()
-        t.angular.z = self.SEARCH_SPEED
-        self.cmd_vel_pub.publish(t)
-
-    def _stop(self):
-        self.cmd_vel_pub.publish(Twist())
-
-    def _rotate(self, vel, duration):
-        ramp = min(0.3, duration / 2.0)
-        start = time.time()
-        end = start + duration
-        while time.time() < end:
-            now = time.time()
-            elapsed = now - start
-            remaining = end - now
-            if elapsed < ramp:
-                scale = elapsed / ramp
-            elif remaining < ramp:
-                scale = remaining / ramp
-            else:
-                scale = 1.0
-            t = Twist()
-            t.angular.z = vel * scale
-            self.cmd_vel_pub.publish(t)
-            time.sleep(0.1)
-        self._stop()
-
-    def _backup(self):
-        self._rotate(0.0, self.BACKUP_DURATION)
-        t = Twist()
-        t.linear.x = -0.15
-        for _ in range(int(self.BACKUP_DURATION * 10)):
-            self.cmd_vel_pub.publish(t)
-            time.sleep(0.1)
-        self._stop()
-
-    def _sector_min_range(self, center_deg, half_width_deg) -> float:
-        if self._last_scan is None:
-            return float('inf')
-        msg = self._last_scan
-        center = math.radians(center_deg)
-        half = math.radians(half_width_deg)
-        best = float('inf')
-        for i in range(len(msg.ranges)):
-            r = msg.ranges[i]
-            if not (msg.range_min < r < 10.0):
-                continue
-            angle = msg.angle_min + i * msg.angle_increment
-            diff = math.atan2(math.sin(angle - center), math.cos(angle - center))
-            if abs(diff) <= half:
-                best = min(best, r)
-        return best
-
-    def _find_best_escape_heading(self):
-        step = 360.0 / self.ESCAPE_SECTOR_COUNT
-        best_angle, best_range = 0.0, -1.0
-        for k in range(self.ESCAPE_SECTOR_COUNT):
-            center = -180.0 + k * step
-            r = self._sector_min_range(center, step / 2.0)
-            if r > best_range:
-                best_range, best_angle = r, center
-        return best_angle, best_range
-
-    def _recover_from_obstacle(self, escalated: bool):
-        front = self._sector_min_range(0.0, self.FRONT_CONE_DEG)
-        rear = self._sector_min_range(180.0, 40.0)
-
-        if rear >= self.ESCAPE_REAR_CLEAR_MIN:
-            self._backup()
-            if escalated:
-                self._rotate(random.choice([1, -1]) * 0.5, self.RECOVERY_ROTATE_DURATION)
-            return
-
-        self.get_logger().warn('Wedged. Scanning for clearest heading.')
-        if self._last_amcl_xy is not None:
-            self._danger_zones.append(self._last_amcl_xy)
-            if len(self._danger_zones) > 20:
-                self._danger_zones = self._danger_zones[-20:]
-
-        best_angle, best_range = self._find_best_escape_heading()
-        turn_dir = 1 if best_angle > 0 else -1
-        duration = min(abs(math.radians(best_angle)) / self.ESCAPE_ROTATE_SPEED,
-                       self.ESCAPE_MAX_ROTATE_DURATION)
-        if escalated:
-            duration *= 1.5
-        self._rotate(turn_dir * self.ESCAPE_ROTATE_SPEED, duration)
-
-        front_after = self._sector_min_range(0.0, self.FRONT_CONE_DEG)
-        if front_after >= self.ESCAPE_REAR_CLEAR_MIN and self.state != 'LOCALIZE':
-            t = Twist()
-            t.linear.x = self.ESCAPE_FORWARD_SPEED
-            for _ in range(int(self.ESCAPE_FORWARD_DURATION * 10)):
-                self.cmd_vel_pub.publish(t)
-                time.sleep(0.1)
-            self._stop()
-
-    def _elapsed(self) -> float:
-        if self.spin_started_at is None:
-            return 0.0
-        return (self.get_clock().now() - self.spin_started_at).nanoseconds * 1e-9
-
-    def _save_yaml(self):
-        import yaml
-        import os
-        data = {}
-        for mid, pose in self.approach_poses.items():
-            data[f'marker_{mid}'] = {
-                'x': float(pose.pose.position.x),
-                'y': float(pose.pose.position.y),
-                'z': float(pose.pose.position.z),
-                'qx': float(pose.pose.orientation.x),
-                'qy': float(pose.pose.orientation.y),
-                'qz': float(pose.pose.orientation.z),
-                'qw': float(pose.pose.orientation.w),
+            subprocess.run(command, timeout=5.0, check=True, capture_output=True, text=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.get_logger().error(f'Teleport failed: {error}')
+
+    def _seconds_since(self, start) -> float:
+        return (self.get_clock().now() - start).nanoseconds * 1e-9
+
+    def _announce(self, *lines: str):
+        rule = '=' * 50
+        for line in (rule, *lines, rule):
+            self.get_logger().info(line)
+
+    def _save_station_poses(self):
+        saved = {}
+        for marker_id, approach in self.approach_poses.items():
+            position, orientation = approach.pose.position, approach.pose.orientation
+            saved[f'marker_{marker_id}'] = {
+                'x': float(position.x), 'y': float(position.y), 'z': float(position.z),
+                'qx': float(orientation.x), 'qy': float(orientation.y),
+                'qz': float(orientation.z), 'qw': float(orientation.w),
             }
         path = os.path.expanduser('~/tiago_ws/found_markers.yaml')
-        with open(path, 'w') as f:
-            yaml.dump(data, f, default_flow_style=False)
+        with open(path, 'w') as file:
+            yaml.dump(saved, file, default_flow_style=False)
         self.get_logger().info(f'Saved: {path}')
 
 
@@ -955,10 +828,7 @@ def main():
         pass
     finally:
         node.destroy_node()
-        try:
-            rclpy.shutdown()
-        except Exception:
-            pass
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

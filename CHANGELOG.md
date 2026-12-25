@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Task 3 says when it did not finish, and both nodes are easier to read. The robot moves as before. Not run in Gazebo.
+
+### Fixed
+
+- Task 3 logged `TASK 3 COMPLETE.` even when it had given up. It now logs, for example, `TASK 3 ABORTED: 1 of 2 cubes placed.`
+- Task 3 reported a cube as attached or detached whenever the Link Attacher answered. It now reads the answer, and logs the reason if the plugin refused.
+- `Ctrl-C` in Task 3 ended with an error message, because ROS was shut down twice.
+- Task 2 logged that the head turns by 45° and 90° at a viewpoint. It turns by 23° and 46°.
+- The scripts are executable. With `colcon build --symlink-install`, as the README builds, ROS did not find the nodes of a fresh clone.
+- `package.xml` declares `action_msgs` and the four description packages of the robot that the simulation looks up.
+- `docs/ARCHITECTURE.md` and `docs/RESULTS.md` match the code and the recorded log: among others the pose in front of a station, the reaction to obstacles, the failures of Task 3 and the times in the table of covariances. Two limitations are new: Task 3 times its turns with the clock of the computer, and it does not check the grasp.
+
+### Changed
+
+- Tasks 2 and 3 share `navigation.launch.py`, which starts Gazebo, the topic relays and Nav2. The commands to start a task are the same.
+- Both nodes have one method for each state and one way to move the joints. With stand-ins for ROS, the old and the new nodes send the same commands at the same times.
+- The checks of the recorded map and station poses are tests, and new tests cover Task 3.
+
+### Removed
+
+- `tiago_exam/config/`: nothing read its two ArUco parameter files and two RViz layouts.
+
 ## [1.0.3] - 2026-12-25
 
 Task 2 no longer stops when it sees the place marker first, and the setup can be followed without the course's own workspace. Neither was run in Gazebo.
