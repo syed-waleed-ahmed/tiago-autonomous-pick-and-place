@@ -1,176 +1,514 @@
 #!/usr/bin/env python3
+"""Task 3: carry two cubes from the pick station to the place station.
+
+The states run INIT -> LOCALIZE -> GOTO_PICK -> DISCOVER_CUBE -> GRASP -> GOTO_PLACE
+-> PLACE and start again at GOTO_PICK for the next cube. DONE follows the last cube,
+or the first step that fails. The station poses are the ones that Task 2 saved.
 """
-Task 3: Pick and Place - Adaptive Arm Control
-Flow: INIT -> LOCALIZE -> GOTO_PICK -> DISCOVER_CUBE -> GRASP -> GOTO_PLACE -> PLACE -> (repeat) -> DONE
-"""
+
 import math
 import os
-import time
 import threading
+import time
+from collections import deque
+from dataclasses import dataclass
 
 import yaml
+
 import rclpy
-from rclpy.node import Node
 from rclpy.action import ActionClient
-from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
 
-from control_msgs.action import FollowJointTrajectory
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-from nav2_msgs.action import NavigateToPose
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
-from std_srvs.srv import Empty
-from linkattacher_msgs.srv import AttachLink, DetachLink
+from action_msgs.msg import GoalStatus
 from aruco_msgs.msg import MarkerArray
+from control_msgs.action import FollowJointTrajectory
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from linkattacher_msgs.srv import AttachLink, DetachLink
+from nav2_msgs.action import NavigateToPose
+from std_srvs.srv import Empty
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
-import PyKDL as kdl
+
+def clamp(value, lowest, highest):
+    return max(lowest, min(highest, value))
 
 
-def kdl_to_pose_stamped(frame: kdl.Frame, parent_frame: str, stamp) -> PoseStamped:
-    ps = PoseStamped()
-    ps.header.frame_id = parent_frame
-    ps.header.stamp = stamp
-    ps.pose.position.x = frame.p.x()
-    ps.pose.position.y = frame.p.y()
-    ps.pose.position.z = frame.p.z()
-    qx, qy, qz, qw = frame.M.GetQuaternion()
-    ps.pose.orientation.x = qx
-    ps.pose.orientation.y = qy
-    ps.pose.orientation.z = qz
-    ps.pose.orientation.w = qw
-    return ps
+@dataclass(frozen=True)
+class JointGroup:
+    """The joints that one controller moves. All times are in seconds.
+
+    ``timeout`` holds for each answer of the controller. Without ``must_arrive``, a motion
+    that ends short of its goal is good enough.
+    """
+
+    name: str
+    client: ActionClient
+    joints: list
+    duration: int
+    timeout: float
+    server_timeout: float
+    must_arrive: bool = True
 
 
 class TaskThreePickPlace(Node):
 
-    # ================================================================
-    # CONFIGURATION
-    # ================================================================
-    ARM_FOLD = [2.6, -1.5, 0.6, 2.0, 1.2, -1.39, 2.0]
-    BASE_REACH = [1.44, 0.50, -0.40, 1.20, 0.60, -0.30, 2.00]
-    PLACE_LOWER = -0.10
-
-    ARM_JOINT_NAMES = [
-        'arm_1_joint', 'arm_2_joint', 'arm_3_joint', 'arm_4_joint',
-        'arm_5_joint', 'arm_6_joint', 'arm_7_joint',
-    ]
-    GRIPPER_JOINT_NAMES = ['gripper_left_finger_joint', 'gripper_right_finger_joint']
-    TORSO_JOINT_NAME = 'torso_lift_joint'
-
-    TORSO_PICK_HEIGHT = 0.20
-    TORSO_NAV_HEIGHT  = 0.10
-
-    GRIPPER_OPEN   = 0.044
-    GRIPPER_CLOSED = 0.030
-
-    PICK_ID       = 26
-    PLACE_ID      = 238
+    PICK_ID = 26
+    PLACE_ID = 238
     CUBE_SEQUENCE = [63, 582]
 
-    AMCL_COV_XY  = 0.07
+    # Joint positions in radians.
+    ARM_FOLD = [2.6, -1.5, 0.6, 2.0, 1.2, -1.39, 2.0]
+    BASE_REACH = [1.44, 0.50, -0.40, 1.20, 0.60, -0.30, 2.00]
+    # The third joint lowers the gripper onto the cube and onto the place surface.
+    GRASP_LOWER = -0.05
+    PLACE_LOWER = -0.10
+
+    HEAD_PITCH_NAV = -0.35
+    HEAD_PITCH_CUBE = -0.55
+
+    # Joint positions in metres.
+    TORSO_NAV_HEIGHT = 0.10
+    TORSO_PICK_HEIGHT = 0.20
+    TORSO_PLACE_HEIGHT = 0.30
+    GRIPPER_OPEN = [0.044, 0.044]
+    GRIPPER_CLOSED = [0.030, 0.030]
+
+    # Localization
+    AMCL_COV_XY = 0.07
     AMCL_COV_YAW = 0.15
     LOCALIZE_SPIN_SPEED = 0.4
     LOCALIZE_MAX_DURATION = 150.0
-    COV_CHECK_INTERVAL = 0.5
 
-    CUBE_SEARCH_TIMEOUT      = 20.0
-    CUBE_MARKER_MIN_RANGE    = 0.15
-    CUBE_MARKER_MAX_RANGE    = 2.0
-    CUBE_CONSISTENCY_COUNT   = 2
-    CUBE_CONSISTENCY_RADIUS  = 0.05
+    # Cube search
+    CUBE_SEARCH_SPEED = 0.35
+    CUBE_SEARCH_TIMEOUT = 20.0
+    CUBE_MARKER_MIN_RANGE = 0.15
+    CUBE_MARKER_MAX_RANGE = 2.0
+    CUBE_CONSISTENCY_COUNT = 2
+    CUBE_CONSISTENCY_RADIUS = 0.05
 
-    HEAD_PITCH_NAV    = -0.35
-    HEAD_PITCH_CUBE   = -0.55
-    HEAD_PITCH_PLACE  = -0.60
+    # The turn that brings the cube over the place surface
+    PLACE_TURN_ANGLE = math.radians(120)
+    PLACE_TURN_SPEED = 0.6
 
-    MAX_RETRIES = 3
+    MAX_ATTEMPTS = 3
 
     def __init__(self):
         super().__init__('task3_pick_place')
 
         self.lock = threading.Lock()
-        cb_group = ReentrantCallbackGroup()
-
-        # ---- state ----
         self.state = 'INIT'
-        self.cube_index = 0
-        self.station_frames = {}
-        self.station_approach_poses = {}
-        self._last_amcl_xy = None
-        self.amcl_cov = None
+        self._steps = {
+            'INIT': self._prepare,
+            'LOCALIZE': self._localize,
+            'GOTO_PICK': self._go_to_pick_station,
+            'DISCOVER_CUBE': self._discover_cube,
+            'GRASP': self._grasp,
+            'GOTO_PLACE': self._go_to_place_station,
+            'PLACE': self._place,
+        }
+
+        self.station_poses = {}
         self.amcl_converged = False
-        self.localize_triggered = False
-        self.head_mode = None
-        self.cube_pose_base = None
-        self.cube_detection_history = []
-        self._last_cov_display_time = 0
-        self.cube_detected = False
-        self.target_cube_id = 63
-        self._rotation_done = False
+        self.head_pitch = None
+        self.cube_index = 0
+        self.cube_position = None
+        self.cube_detections = deque(maxlen=self.CUBE_CONSISTENCY_COUNT)
 
-        # ---- publishers/subscribers ----
-        self.cmd_vel_pub = self.create_publisher(Twist, '/mobile_base_controller/cmd_vel_unstamped', 10)
+        # The callbacks run while run() waits for a motion to end.
+        callback_group = ReentrantCallbackGroup()
 
-        map_qos = QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
-                             reliability=QoSReliabilityPolicy.RELIABLE)
+        self.cmd_vel_pub = self.create_publisher(
+            Twist, '/mobile_base_controller/cmd_vel_unstamped', 10)
         self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._on_amcl, 10,
-                                 callback_group=cb_group)
+                                 callback_group=callback_group)
         self.create_subscription(MarkerArray, '/aruco_cubes/markers', self._on_cube_markers, 10,
-                                 callback_group=cb_group)
+                                 callback_group=callback_group)
 
-        # ---- action/service clients ----
-        self.arm_client = ActionClient(self, FollowJointTrajectory,
-                                       'arm_controller/follow_joint_trajectory',
-                                       callback_group=cb_group)
-        self.torso_client = ActionClient(self, FollowJointTrajectory,
-                                         'torso_controller/follow_joint_trajectory',
-                                         callback_group=cb_group)
-        self.gripper_client = ActionClient(self, FollowJointTrajectory,
-                                           'gripper_controller/follow_joint_trajectory',
-                                           callback_group=cb_group)
-        self.head_client = ActionClient(self, FollowJointTrajectory,
-                                        'head_controller/follow_joint_trajectory',
-                                        callback_group=cb_group)
+        def controller(name):
+            return ActionClient(self, FollowJointTrajectory,
+                                f'{name}/follow_joint_trajectory', callback_group=callback_group)
+
+        self.arm = JointGroup(
+            'Arm', controller('arm_controller'),
+            ['arm_1_joint', 'arm_2_joint', 'arm_3_joint', 'arm_4_joint',
+             'arm_5_joint', 'arm_6_joint', 'arm_7_joint'],
+            duration=3, timeout=10.0, server_timeout=2.0)
+        self.torso = JointGroup(
+            'Torso', controller('torso_controller'), ['torso_lift_joint'],
+            duration=3, timeout=10.0, server_timeout=2.0)
+        # The fingers stop at the cube, before they reach the closed position.
+        self.gripper = JointGroup(
+            'Gripper', controller('gripper_controller'),
+            ['gripper_left_finger_joint', 'gripper_right_finger_joint'],
+            duration=1, timeout=3.0, server_timeout=1.0, must_arrive=False)
+        self.head = JointGroup(
+            'Head', controller('head_controller'), ['head_1_joint', 'head_2_joint'],
+            duration=2, timeout=3.0, server_timeout=1.0, must_arrive=False)
+
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose',
-                                       callback_group=cb_group)
-        self.relocalize_cli = self.create_client(Empty, '/reinitialize_global_localization',
-                                                 callback_group=cb_group)
-        self.attach_cli = self.create_client(AttachLink, '/ATTACHLINK', callback_group=cb_group)
-        self.detach_cli = self.create_client(DetachLink, '/DETACHLINK', callback_group=cb_group)
+                                       callback_group=callback_group)
+        self.relocalize_client = self.create_client(
+            Empty, '/reinitialize_global_localization', callback_group=callback_group)
+        self.attach_client = self.create_client(
+            AttachLink, '/ATTACHLINK', callback_group=callback_group)
+        self.detach_client = self.create_client(
+            DetachLink, '/DETACHLINK', callback_group=callback_group)
 
         self.get_logger().info('Task 3 pick-and-place node constructed.')
 
-    # ================================================================
-    # ADAPTIVE ARM POSITIONING
-    # ================================================================
+    # State machine
+
+    def run(self):
+        """Run the states one after the other. Each step returns the state that follows."""
+        self.get_logger().info('=== Task 3: Pick and Place - starting state machine ===')
+        while rclpy.ok():
+            self.get_logger().info(f'--- STATE: {self.state} ---')
+            if self.state == 'DONE':
+                self._report()
+                return
+            self.state = self._steps[self.state]()
+
+    def _prepare(self) -> str:
+        if not self._move(self.arm, self.ARM_FOLD, 'Fold to safe position'):
+            return self._abort('The arm is not folded')
+        self._tilt_head(self.HEAD_PITCH_NAV)
+        if not self._load_station_poses():
+            return self._abort('The station poses are not loaded')
+        return 'LOCALIZE'
+
+    def _localize(self) -> str:
+        """Turn on the spot until AMCL has converged, or for LOCALIZE_MAX_DURATION at most."""
+        if self.relocalize_client.wait_for_service(timeout_sec=3.0):
+            self.relocalize_client.call_async(Empty.Request())
+            self.get_logger().info('AMCL global localization triggered.')
+        else:
+            self.get_logger().warn('Global localization service not available.')
+
+        self.get_logger().info('=== LOCALIZING: Spinning to converge ===')
+        start = time.time()
+        while not self.amcl_converged and time.time() - start < self.LOCALIZE_MAX_DURATION:
+            self._turn(self.LOCALIZE_SPIN_SPEED)
+            time.sleep(0.1)
+        self._stop()
+        if self.amcl_converged:
+            self.get_logger().info('Localization complete!')
+        else:
+            self.get_logger().warn('AMCL did not converge within timeout - proceeding anyway.')
+        return 'GOTO_PICK'
+
+    def _go_to_pick_station(self) -> str:
+        return self._go_to_station(self.PICK_ID, 'pick station', 'DISCOVER_CUBE')
+
+    def _discover_cube(self) -> str:
+        """Turn on the spot until the callback has the position of the target cube."""
+        target_id = self.CUBE_SEQUENCE[self.cube_index]
+        with self.lock:
+            self.cube_position = None
+            self.cube_detections.clear()
+
+        self.get_logger().info(f'=== SEARCHING FOR CUBE {target_id} ===')
+        if not self._tilt_head(self.HEAD_PITCH_CUBE):
+            self.get_logger().warn('Could not tilt head for cube search')
+
+        # Turn in one direction: within the timeout that is a little more than a full
+        # circle, so the cube passes the camera wherever it is.
+        start = time.time()
+        while time.time() - start < self.CUBE_SEARCH_TIMEOUT:
+            if self.cube_position is not None:
+                self._stop()
+                return 'GRASP'
+            self._turn(self.CUBE_SEARCH_SPEED)
+            time.sleep(0.1)
+        self._stop()
+        return self._abort(f'Cube {target_id} not found within {self.CUBE_SEARCH_TIMEOUT:.0f} s')
+
+    def _grasp(self) -> str:
+        cube_id = self.CUBE_SEQUENCE[self.cube_index]
+        self.get_logger().info(f'--- Picking cube {cube_id} ---')
+        reach = self._calculate_arm_position_from_cube()
+        grasp = reach.copy()
+        grasp[2] += self.GRASP_LOWER
+
+        self._move_torso(self.TORSO_PICK_HEIGHT, 'Raising torso')
+        if not (self._move(self.gripper, self.GRIPPER_OPEN, 'Opening gripper')
+                and self._move(self.arm, reach, 'Adaptive Reach')
+                and self._move(self.arm, grasp, 'Descend to grasp')
+                and self._move(self.gripper, self.GRIPPER_CLOSED, 'Closing gripper')):
+            return self._abort('Pick sequence failed')
+        self._call_link_attacher(self.attach_client, AttachLink.Request(), cube_id, 'attached')
+        if not self._move(self.arm, self.ARM_FOLD, 'Folding arm'):
+            return self._abort('Pick sequence failed')
+        self._move_torso(self.TORSO_NAV_HEIGHT, 'Lowering torso')
+        return 'GOTO_PLACE'
+
+    def _go_to_place_station(self) -> str:
+        return self._go_to_station(self.PLACE_ID, 'place station', 'PLACE')
+
+    def _go_to_station(self, marker_id: int, name: str, next_state: str) -> str:
+        self._tilt_head(self.HEAD_PITCH_NAV)
+        if not self._retry(f'Navigation to the {name}',
+                           lambda: self._navigate_to(self.station_poses[marker_id])):
+            return self._abort(f'The {name} was not reached')
+        return next_state
+
+    def _place(self) -> str:
+        """Put the cube down with a fixed sequence of motions, then choose the next cube."""
+        cube_id = self.CUBE_SEQUENCE[self.cube_index]
+        self.get_logger().info(f'--- Placing cube {cube_id} ---')
+        lowered = self.BASE_REACH.copy()
+        lowered[2] += self.PLACE_LOWER
+
+        self._move_torso(self.TORSO_PICK_HEIGHT, 'Raising torso for place')
+        if not (self._move(self.arm, self.BASE_REACH, 'Place Reach')
+                and self._move(self.arm, lowered, 'Descend to place')):
+            return self._abort('Place sequence failed')
+        self._move_torso(self.TORSO_PLACE_HEIGHT, 'Raising torso over the surface')
+        self._turn_to_place_surface()
+        if not self._move(self.gripper, self.GRIPPER_OPEN, 'Opening gripper'):
+            return self._abort('Place sequence failed')
+        self._call_link_attacher(self.detach_client, DetachLink.Request(), cube_id, 'detached')
+        if not (self._move(self.arm, self.BASE_REACH, 'Lifting arm')
+                and self._move(self.arm, self.ARM_FOLD, 'Folding arm')):
+            return self._abort('Place sequence failed')
+        self._move_torso(self.TORSO_NAV_HEIGHT, 'Lowering torso')
+
+        self.cube_index += 1
+        if self.cube_index == len(self.CUBE_SEQUENCE):
+            self.get_logger().info('All cubes placed successfully!')
+            return 'DONE'
+        self.get_logger().info(
+            f'--- Moving to next cube: {self.CUBE_SEQUENCE[self.cube_index]} ---')
+        return 'GOTO_PICK'
+
+    def _abort(self, reason: str) -> str:
+        self.get_logger().error(f'{reason} - aborting task.')
+        return 'DONE'
+
+    def _report(self):
+        self.get_logger().info('========================================')
+        if self.cube_index == len(self.CUBE_SEQUENCE):
+            self.get_logger().info('TASK 3 COMPLETE.')
+        else:
+            self.get_logger().error(
+                f'TASK 3 ABORTED: {self.cube_index} of {len(self.CUBE_SEQUENCE)} cubes placed.')
+        self.get_logger().info('========================================')
+
+    # Perception
+
+    def _on_amcl(self, msg: PoseWithCovarianceStamped):
+        if self.amcl_converged:
+            return
+        cov_x, cov_y, cov_yaw = (msg.pose.covariance[i] for i in (0, 7, 35))
+        self.get_logger().info(
+            f'AMCL cov x={cov_x:.4f} y={cov_y:.4f} yaw={cov_yaw:.4f}  '
+            f'(threshold: {self.AMCL_COV_XY:.2f}, {self.AMCL_COV_YAW:.2f})',
+            throttle_duration_sec=0.5)
+        if (cov_x < self.AMCL_COV_XY and cov_y < self.AMCL_COV_XY
+                and cov_yaw < self.AMCL_COV_YAW):
+            self.amcl_converged = True
+            self.get_logger().info(
+                f'AMCL converged! cov=({cov_x:.4f}, {cov_y:.4f}, {cov_yaw:.4f})')
+
+    def _on_cube_markers(self, msg: MarkerArray):
+        """Take the position of the target cube from detections that agree with each other."""
+        if self.state != 'DISCOVER_CUBE':
+            return
+        target_id = self.CUBE_SEQUENCE[self.cube_index]
+        with self.lock:
+            for marker in msg.markers:
+                position = marker.pose.pose.position
+                distance = math.hypot(position.x, position.y)
+                if marker.id != target_id or not (
+                        self.CUBE_MARKER_MIN_RANGE < distance < self.CUBE_MARKER_MAX_RANGE):
+                    continue
+
+                self.cube_detections.append((position.x, position.y, position.z))
+                if len(self.cube_detections) < self.CUBE_CONSISTENCY_COUNT:
+                    continue
+                mean_x, mean_y, mean_z = (
+                    sum(values) / len(values) for values in zip(*self.cube_detections))
+                if any(math.hypot(x - mean_x, y - mean_y) > self.CUBE_CONSISTENCY_RADIUS
+                       for x, y, _ in self.cube_detections):
+                    self.cube_detections.clear()
+                    continue
+
+                self.cube_position = (mean_x, mean_y, mean_z)
+                self.get_logger().info(f'Target cube {marker.id} detected at: '
+                                       f'({mean_x:.2f}, {mean_y:.2f}, {mean_z:.2f})')
+
+    # Navigation
+
+    def _load_station_poses(self) -> bool:
+        path = os.path.expanduser('~/tiago_ws/found_markers.yaml')
+        try:
+            with open(path) as file:
+                saved = yaml.safe_load(file) or {}
+        except (OSError, yaml.YAMLError) as error:
+            self.get_logger().error(f'Failed to load {path}: {error}')
+            return False
+
+        for marker_id, name in ((self.PICK_ID, 'pick'), (self.PLACE_ID, 'place')):
+            if f'marker_{marker_id}' not in saved:
+                self.get_logger().error(f'Marker {marker_id} not found in saved file')
+                continue
+            entry = saved[f'marker_{marker_id}']
+            pose = PoseStamped()
+            pose.header.frame_id = 'map'
+            pose.pose.position.x = float(entry['x'])
+            pose.pose.position.y = float(entry['y'])
+            pose.pose.orientation.z = float(entry['qz'])
+            pose.pose.orientation.w = float(entry['qw'])
+            self.station_poses[marker_id] = pose
+            self.get_logger().info(
+                f'Loaded {name} station marker {marker_id} at '
+                f'({pose.pose.position.x:.2f}, {pose.pose.position.y:.2f})')
+        return len(self.station_poses) == 2
+
+    def _navigate_to(self, pose: PoseStamped, timeout=90.0) -> bool:
+        if not self.nav_client.wait_for_server(timeout_sec=3.0):
+            self.get_logger().error('NavigateToPose action server not available')
+            return False
+        goal = NavigateToPose.Goal()
+        goal.pose = pose
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+
+        self.get_logger().info(
+            f'Navigating to ({pose.pose.position.x:.2f}, {pose.pose.position.y:.2f})...')
+        response = self.nav_client.send_goal_async(goal)
+        if not self._wait_future(response, 5.0):
+            self.get_logger().error('Nav goal send timed out')
+            return False
+        goal_handle = response.result()
+        if not goal_handle.accepted:
+            self.get_logger().error('Nav goal rejected')
+            return False
+
+        result = goal_handle.get_result_async()
+        if not self._wait_future(result, timeout):
+            self.get_logger().error('Navigation timed out - cancelling')
+            goal_handle.cancel_goal_async()
+            return False
+        status = result.result().status
+        if status != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().warn(f'Navigation ended with status={status}.')
+            return False
+        self.get_logger().info('Navigation succeeded.')
+        return True
+
+    # Motion of the base
+
+    def _turn(self, speed: float):
+        command = Twist()
+        command.angular.z = speed
+        self.cmd_vel_pub.publish(command)
+
+    def _stop(self):
+        self.cmd_vel_pub.publish(Twist())
+
+    def _turn_to_place_surface(self):
+        self.get_logger().info('Rotating 120 degrees left...')
+        start = time.time()
+        while time.time() - start < self.PLACE_TURN_ANGLE / self.PLACE_TURN_SPEED:
+            self._turn(self.PLACE_TURN_SPEED)
+            time.sleep(0.05)
+        self._stop()
+        time.sleep(0.3)
+
+    # Motion of the joints
 
     def _calculate_arm_position_from_cube(self) -> list:
-        if self.cube_pose_base is None:
-            return self.BASE_REACH.copy()
+        """Joint positions that bring the gripper over the detected cube.
 
-        cx, cy, cz = self.cube_pose_base
-        arm_pos = self.BASE_REACH.copy()
+        A linear fit that was found by trial on this arm, not inverse kinematics. The limits
+        keep the arm in the range that was tried.
+        """
+        x, y, z = self.cube_position
+        positions = self.BASE_REACH.copy()
+        positions[0] = clamp(1.0 + (x - 0.3) * 1.2, 0.8, 2.0)
+        positions[1] = clamp(0.3 + y * 1.2, -0.5, 0.9)
+        positions[2] = clamp(-0.4 + z * 0.3, -0.6, -0.1)
+        positions[4] = clamp(0.5 + z * 0.2, 0.3, 0.7)
+        return positions
 
-        arm_pos[0] = max(0.8, min(2.0, 1.0 + (cx - 0.3) * 1.2))
-        arm_pos[1] = max(-0.5, min(0.9, 0.3 + cy * 1.2))
-        arm_pos[2] = max(-0.6, min(-0.1, -0.4 + cz * 0.3))
-        arm_pos[4] = max(0.3, min(0.7, 0.5 + cz * 0.2))
-        arm_pos[3] = 1.2
-        arm_pos[5] = -0.3
-        arm_pos[6] = 2.0
-        return arm_pos
+    def _tilt_head(self, pitch: float) -> bool:
+        if self.head_pitch == pitch:
+            return True
+        if not self._try_move(self.head, [0.0, pitch], f'Tilting to {pitch} rad'):
+            return False
+        self.head_pitch = pitch
+        return True
 
-    def _get_adaptive_reach_position(self) -> list:
-        if self.cube_pose_base is not None:
-            return self._calculate_arm_position_from_cube()
-        return self.BASE_REACH.copy()
+    def _move_torso(self, height: float, motion: str):
+        """Move the torso. The sequences go on without it, since the arm does the work."""
+        if not self._move(self.torso, [height], motion):
+            self.get_logger().warn(f'{motion} failed - continuing anyway.')
 
-    # ================================================================
-    # HELPERS
-    # ================================================================
+    def _move(self, group: JointGroup, positions, motion: str) -> bool:
+        return self._retry(motion, lambda: self._try_move(group, positions, motion))
 
-    def _wait_future(self, future, timeout) -> bool:
+    def _try_move(self, group: JointGroup, positions, motion: str) -> bool:
+        """Send one trajectory point to the controller of the group and wait for the result."""
+        if not group.client.wait_for_server(timeout_sec=group.server_timeout):
+            self.get_logger().error(f'{group.name} action server not available')
+            return False
+
+        point = JointTrajectoryPoint()
+        point.positions = list(positions)
+        point.time_from_start.sec = group.duration
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = JointTrajectory()
+        goal.trajectory.joint_names = group.joints
+        goal.trajectory.points.append(point)
+
+        self.get_logger().info(f'{group.name}: {motion}...')
+        response = group.client.send_goal_async(goal)
+        if not self._wait_future(response, group.timeout):
+            self.get_logger().error(f'{group.name} goal send timed out ({motion})')
+            return False
+        goal_handle = response.result()
+        if not goal_handle.accepted:
+            self.get_logger().error(f'{group.name} goal rejected ({motion})')
+            return False
+
+        result = goal_handle.get_result_async()
+        if not self._wait_future(result, group.timeout):
+            self.get_logger().error(f'{group.name} execution timed out ({motion})')
+            return False
+        error_code = result.result().result.error_code
+        if group.must_arrive and error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+            self.get_logger().error(
+                f'{group.name} execution failed with error code {error_code} ({motion})')
+            return False
+        self.get_logger().info(f'{group.name}: {motion} complete.')
+        return True
+
+    def _call_link_attacher(self, client, request, cube_id: int, outcome: str):
+        """Have Gazebo join the cube to the gripper, or release it.
+
+        The sequence goes on if that fails: the closed gripper may hold the cube by friction.
+        """
+        if not client.wait_for_service(timeout_sec=2.0):
+            self.get_logger().warn(f'Cube {cube_id} not {outcome}: service not available.')
+            return
+        request.model1_name = 'tiago'
+        request.link1_name = 'gripper_left_finger_link'
+        request.model2_name = f'aruco_cube_exam_id{cube_id}'
+        request.link2_name = 'link'
+        response = client.call_async(request)
+        if not self._wait_future(response, 5.0):
+            self.get_logger().warn(f'Cube {cube_id} not {outcome}: no answer.')
+        elif not response.result().success:
+            self.get_logger().warn(f'Cube {cube_id} not {outcome}: {response.result().message}')
+        else:
+            self.get_logger().info(f'Cube {cube_id} {outcome}.')
+
+    # Helpers
+
+    def _wait_future(self, future, timeout: float) -> bool:
+        """Wait while the executor's threads work. False when the time is up."""
         start = time.time()
         while not future.done():
             if time.time() - start > timeout:
@@ -178,580 +516,14 @@ class TaskThreePickPlace(Node):
             time.sleep(0.02)
         return True
 
-    def _retry(self, fn, name, max_retries=None) -> bool:
-        max_retries = max_retries or self.MAX_RETRIES
-        for attempt in range(1, max_retries + 1):
-            if fn():
+    def _retry(self, name: str, action) -> bool:
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            if action():
                 return True
-            self.get_logger().warn(f'{name} failed (attempt {attempt}/{max_retries}) - retrying...')
+            self.get_logger().warn(f'{name} failed (attempt {attempt}/{self.MAX_ATTEMPTS})')
             time.sleep(0.5)
-        self.get_logger().error(f'{name} failed after {max_retries} attempts.')
+        self.get_logger().error(f'{name} failed after {self.MAX_ATTEMPTS} attempts.')
         return False
-
-    # ================================================================
-    # MOTION PRIMITIVES
-    # ================================================================
-
-    def move_arm(self, positions, motion_name="", timeout=10.0) -> bool:
-        if not self.arm_client.wait_for_server(timeout_sec=2.0):
-            self.get_logger().error('Arm action server not available')
-            return False
-
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory = JointTrajectory()
-        goal.trajectory.joint_names = self.ARM_JOINT_NAMES
-        pt = JointTrajectoryPoint()
-        pt.positions = list(positions)
-        pt.time_from_start.sec = 3
-        goal.trajectory.points.append(pt)
-
-        if motion_name:
-            self.get_logger().info(f'Arm: {motion_name}...')
-
-        fut = self.arm_client.send_goal_async(goal)
-        if not self._wait_future(fut, timeout):
-            self.get_logger().error(f'Arm goal send timed out ({motion_name})')
-            return False
-        gh = fut.result()
-        if gh is None or not gh.accepted:
-            self.get_logger().error(f'Arm goal rejected ({motion_name})')
-            return False
-
-        res_fut = gh.get_result_async()
-        if not self._wait_future(res_fut, timeout):
-            self.get_logger().error(f'Arm execution timed out ({motion_name})')
-            return False
-
-        result = res_fut.result()
-        ok = result is not None and result.result.error_code == 0
-        if ok and motion_name:
-            self.get_logger().info(f'Arm: {motion_name} complete.')
-        return ok
-
-    def move_torso(self, height, motion_name="", timeout=10.0) -> bool:
-        if not self.torso_client.wait_for_server(timeout_sec=2.0):
-            self.get_logger().error('Torso action server not available')
-            return False
-
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory = JointTrajectory()
-        goal.trajectory.joint_names = [self.TORSO_JOINT_NAME]
-        pt = JointTrajectoryPoint()
-        pt.positions = [height]
-        pt.time_from_start.sec = 3
-        goal.trajectory.points.append(pt)
-
-        if motion_name:
-            self.get_logger().info(f'Torso: {motion_name}...')
-
-        fut = self.torso_client.send_goal_async(goal)
-        if not self._wait_future(fut, timeout):
-            self.get_logger().error(f'Torso goal send timed out ({motion_name})')
-            return False
-        gh = fut.result()
-        if gh is None or not gh.accepted:
-            self.get_logger().error(f'Torso goal rejected ({motion_name})')
-            return False
-
-        res_fut = gh.get_result_async()
-        if not self._wait_future(res_fut, timeout):
-            self.get_logger().error(f'Torso execution timed out ({motion_name})')
-            return False
-
-        result = res_fut.result()
-        ok = result is not None and result.result.error_code == 0
-        if ok and motion_name:
-            self.get_logger().info(f'Torso: {motion_name} complete.')
-        return ok
-
-    def set_gripper(self, position, motion_name="", timeout=3.0) -> bool:
-        if not self.gripper_client.wait_for_server(timeout_sec=1.0):
-            self.get_logger().warn('Gripper action server not available.')
-            return False
-
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory = JointTrajectory()
-        goal.trajectory.joint_names = self.GRIPPER_JOINT_NAMES
-        pt = JointTrajectoryPoint()
-        pt.positions = [position, position]
-        pt.time_from_start.sec = 1
-        goal.trajectory.points.append(pt)
-
-        if motion_name:
-            self.get_logger().info(f'Gripper: {motion_name}...')
-
-        fut = self.gripper_client.send_goal_async(goal)
-        if not self._wait_future(fut, timeout):
-            self.get_logger().error(f'Gripper goal send timed out ({motion_name})')
-            return False
-        gh = fut.result()
-        if gh is None or not gh.accepted:
-            self.get_logger().error(f'Gripper goal rejected ({motion_name})')
-            return False
-
-        res_fut = gh.get_result_async()
-        if not self._wait_future(res_fut, timeout):
-            self.get_logger().error(f'Gripper execution timed out ({motion_name})')
-            return False
-
-        if motion_name:
-            self.get_logger().info(f'Gripper: {motion_name} complete.')
-        return True
-
-    def attach_cube(self, cube_id) -> bool:
-        if not self.attach_cli.wait_for_service(timeout_sec=2.0):
-            self.get_logger().warn('ATTACHLINK unavailable - relying on friction grasp.')
-            return False
-
-        req = AttachLink.Request()
-        req.model1_name = 'tiago'
-        req.link1_name = 'gripper_left_finger_link'
-        req.model2_name = f'aruco_cube_exam_id{cube_id}'
-        req.link2_name = 'link'
-
-        fut = self.attach_cli.call_async(req)
-        if not self._wait_future(fut, 5.0):
-            self.get_logger().warn(f'Attach call timed out for cube {cube_id}.')
-            return False
-        if not fut.result().success:
-            self.get_logger().warn(
-                f'Attach call refused for cube {cube_id}: {fut.result().message}')
-            return False
-        self.get_logger().info(f'Cube {cube_id} attached.')
-        return True
-
-    def detach_cube(self, cube_id) -> bool:
-        if not self.detach_cli.wait_for_service(timeout_sec=2.0):
-            self.get_logger().warn('DETACHLINK unavailable.')
-            return False
-
-        req = DetachLink.Request()
-        req.model1_name = 'tiago'
-        req.link1_name = 'gripper_left_finger_link'
-        req.model2_name = f'aruco_cube_exam_id{cube_id}'
-        req.link2_name = 'link'
-
-        fut = self.detach_cli.call_async(req)
-        if not self._wait_future(fut, 5.0):
-            self.get_logger().warn(f'Detach call timed out for cube {cube_id}.')
-            return False
-        if not fut.result().success:
-            self.get_logger().warn(
-                f'Detach call refused for cube {cube_id}: {fut.result().message}')
-            return False
-        self.get_logger().info(f'Cube {cube_id} detached.')
-        return True
-
-    def _tilt_head(self, pitch, mode, timeout=3.0) -> bool:
-        if self.head_mode == mode:
-            return True
-        if not self.head_client.wait_for_server(timeout_sec=1.0):
-            return False
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory = JointTrajectory()
-        goal.trajectory.joint_names = ['head_1_joint', 'head_2_joint']
-        pt = JointTrajectoryPoint()
-        pt.positions = [0.0, pitch]
-        pt.time_from_start.sec = 2
-        goal.trajectory.points.append(pt)
-        fut = self.head_client.send_goal_async(goal)
-        if not self._wait_future(fut, timeout):
-            return False
-        gh = fut.result()
-        if gh is None or not gh.accepted:
-            return False
-        res_fut = gh.get_result_async()
-        if not self._wait_future(res_fut, timeout):
-            return False
-        self.head_mode = mode
-        return True
-
-    # ================================================================
-    # ROTATION
-    # ================================================================
-
-    def _rotate_left_120(self):
-        self.get_logger().info('Rotating 120 degrees left...')
-        t = Twist()
-        t.angular.z = 0.6
-        duration = (2 * math.pi / 3) / 0.6
-        start_time = time.time()
-        while time.time() - start_time < duration:
-            self.cmd_vel_pub.publish(t)
-            time.sleep(0.05)
-        self._stop()
-        time.sleep(0.3)
-
-    # ================================================================
-    # PICK SEQUENCE
-    # ================================================================
-
-    def _pick_cube(self) -> bool:
-        cube_id = self.CUBE_SEQUENCE[self.cube_index]
-        self.get_logger().info(f'--- Picking cube {cube_id} ---')
-
-        # 1. Raise torso
-        if not self._retry(lambda: self.move_torso(self.TORSO_PICK_HEIGHT, 'Raising torso'), 'raise torso'):
-            self.get_logger().warn('Torso movement failed - continuing with pick sequence anyway.')
-
-        # 2. Open gripper
-        if not self._retry(lambda: self.set_gripper(self.GRIPPER_OPEN, 'Opening gripper'), 'open gripper'):
-            return False
-
-        # 3. Move to reach position (above cube)
-        reach_pos = self._get_adaptive_reach_position()
-        if not self._retry(lambda: self.move_arm(reach_pos, 'Adaptive Reach'), 'adaptive reach'):
-            return False
-
-        # 4. Move to grasp position (at cube)
-        grasp_pos = [reach_pos[0], reach_pos[1], reach_pos[2] - 0.05, reach_pos[3], reach_pos[4], reach_pos[5], reach_pos[6]]
-        if not self._retry(lambda: self.move_arm(grasp_pos, 'Descend to grasp'), 'descend'):
-            return False
-
-        # 5. Close gripper
-        if not self._retry(lambda: self.set_gripper(self.GRIPPER_CLOSED, 'Closing gripper'), 'close gripper'):
-            return False
-
-        # 6. Attach cube
-        if not self.attach_cube(cube_id):
-            self.get_logger().warn('Attach failed - relying on friction grasp only.')
-
-        # 7. Fold arm
-        if not self._retry(lambda: self.move_arm(self.ARM_FOLD, 'Folding arm'), 'fold arm'):
-            return False
-
-        # 8. Lower torso
-        if not self._retry(lambda: self.move_torso(self.TORSO_NAV_HEIGHT, 'Lowering torso'), 'lower torso'):
-            self.get_logger().warn('Torso lowering failed - continuing with pick sequence anyway.')
-
-        return True
-
-    # ================================================================
-    # PLACE SEQUENCE
-    # ================================================================
-
-    def _place_cube(self) -> bool:
-        cube_id = self.CUBE_SEQUENCE[self.cube_index]
-        self.get_logger().info(f'--- Placing cube {cube_id} ---')
-
-        # 1. Raise torso
-        if not self._retry(lambda: self.move_torso(self.TORSO_PICK_HEIGHT, 'Raising torso for place'), 'raise torso'):
-            self.get_logger().warn('Torso movement failed - continuing with place sequence anyway.')
-
-        # 2. Move to reach position (above table)
-        reach_pos = self.BASE_REACH.copy()
-        if not self._retry(lambda: self.move_arm(reach_pos, 'Place Reach'), 'place reach'):
-            return False
-
-        # 3. Lower arm to place position
-        place_pos = reach_pos.copy()
-        place_pos[2] += self.PLACE_LOWER
-        if not self._retry(lambda: self.move_arm(place_pos, 'Descend to place'), 'descend place'):
-            return False
-
-        # 4. Raise torso to 0.30
-        if not self._retry(lambda: self.move_torso(0.30, 'Raising torso to 0.30'), 'raise torso 0.30'):
-            self.get_logger().warn('Torso raise to 0.30 failed - continuing anyway.')
-
-        # 5. Rotate 120° left
-        self._rotate_left_120()
-
-        # 6. Open gripper
-        if not self._retry(lambda: self.set_gripper(self.GRIPPER_OPEN, 'Opening gripper'), 'open gripper'):
-            return False
-
-        # 7. Detach cube
-        if not self.detach_cube(cube_id):
-            self.get_logger().warn('Detach failed - continuing anyway.')
-
-        # 8. Lift arm
-        lift_pos = place_pos.copy()
-        lift_pos[2] += 0.10
-        if not self._retry(lambda: self.move_arm(lift_pos, 'Lifting arm'), 'lift arm'):
-            return False
-
-        # 9. Fold arm
-        if not self._retry(lambda: self.move_arm(self.ARM_FOLD, 'Folding arm'), 'fold arm'):
-            return False
-
-        # 10. Lower torso
-        if not self._retry(lambda: self.move_torso(self.TORSO_NAV_HEIGHT, 'Lowering torso'), 'lower torso'):
-            self.get_logger().warn('Torso lowering failed - continuing with place sequence anyway.')
-
-        return True
-
-    # ================================================================
-    # SUBSCRIBERS
-    # ================================================================
-
-    def _on_amcl(self, msg: PoseWithCovarianceStamped):
-        c = msg.pose.covariance
-        self.amcl_cov = (c[0], c[7], c[35])
-        self._last_amcl_xy = (msg.pose.pose.position.x, msg.pose.pose.position.y)
-
-        if not self.amcl_converged:
-            cx, cy, cyaw = self.amcl_cov
-            now = time.time()
-            if now - self._last_cov_display_time > self.COV_CHECK_INTERVAL:
-                self.get_logger().info(
-                    f'AMCL cov x={cx:.4f} y={cy:.4f} yaw={cyaw:.4f}  '
-                    f'(threshold: {self.AMCL_COV_XY:.2f}, {self.AMCL_COV_YAW:.2f})'
-                )
-                self._last_cov_display_time = now
-
-            if cx < self.AMCL_COV_XY and cy < self.AMCL_COV_XY and cyaw < self.AMCL_COV_YAW:
-                self.amcl_converged = True
-                self.get_logger().info(f'AMCL converged! cov=({cx:.4f}, {cy:.4f}, {cyaw:.4f})')
-
-    def _on_cube_markers(self, msg: MarkerArray):
-        if not msg.markers or self.state != 'DISCOVER_CUBE':
-            return
-        
-        target_id = self.CUBE_SEQUENCE[self.cube_index]
-        
-        with self.lock:
-            for m in msg.markers:
-                if m.id != target_id:
-                    continue
-                    
-                px, py, pz = (m.pose.pose.position.x, m.pose.pose.position.y, m.pose.pose.position.z)
-                planar_range = math.hypot(px, py)
-                
-                if not (self.CUBE_MARKER_MIN_RANGE < planar_range < self.CUBE_MARKER_MAX_RANGE):
-                    continue
-                
-                self.cube_detection_history.append((px, py, pz, time.time()))
-                if len(self.cube_detection_history) > self.CUBE_CONSISTENCY_COUNT:
-                    self.cube_detection_history.pop(0)
-                
-                if len(self.cube_detection_history) < self.CUBE_CONSISTENCY_COUNT:
-                    continue
-                
-                avg_x = sum(p[0] for p in self.cube_detection_history) / len(self.cube_detection_history)
-                avg_y = sum(p[1] for p in self.cube_detection_history) / len(self.cube_detection_history)
-                avg_z = sum(p[2] for p in self.cube_detection_history) / len(self.cube_detection_history)
-                
-                if any(math.hypot(p[0] - avg_x, p[1] - avg_y) > self.CUBE_CONSISTENCY_RADIUS
-                       for p in self.cube_detection_history):
-                    self.cube_detection_history.clear()
-                    continue
-                
-                self.cube_pose_base = (avg_x, avg_y, avg_z)
-                self.cube_detected = True
-                self.get_logger().info(f'Target cube {m.id} detected at: ({avg_x:.2f}, {avg_y:.2f}, {avg_z:.2f})')
-
-    # ================================================================
-    # NAVIGATION & LOCALIZATION
-    # ================================================================
-
-    def _load_saved_coordinates(self) -> bool:
-        path = os.path.expanduser('~/tiago_ws/found_markers.yaml')
-        if not os.path.exists(path):
-            self.get_logger().error(f'Saved coordinates file not found: {path}')
-            return False
-        try:
-            with open(path) as f:
-                data = yaml.safe_load(f) or {}
-        except Exception as e:
-            self.get_logger().error(f'Failed to load {path}: {e}')
-            return False
-
-        loaded = 0
-        for sid, name in ((self.PICK_ID, 'pick'), (self.PLACE_ID, 'place')):
-            key = f'marker_{sid}'
-            if key not in data:
-                self.get_logger().error(f'Marker {sid} not found in saved file')
-                continue
-            d = data[key]
-            gx, gy, qz, qw = d['x'], d['y'], d['qz'], d['qw']
-            yaw = 2.0 * math.atan2(qz, qw)
-
-            self.station_frames[sid] = kdl.Frame(kdl.Rotation.Identity(), kdl.Vector(gx, gy, 0.0))
-            approach = kdl.Frame(kdl.Rotation.RotZ(yaw), kdl.Vector(gx, gy, 0.0))
-            self.station_approach_poses[sid] = kdl_to_pose_stamped(
-                approach, 'map', self.get_clock().now().to_msg())
-            self.get_logger().info(f'Loaded {name} station marker {sid} at ({gx:.2f}, {gy:.2f})')
-            loaded += 1
-        return loaded == 2
-
-    def _navigate_to(self, pose: PoseStamped, timeout=90.0) -> bool:
-        if not self.nav_client.wait_for_server(timeout_sec=3.0):
-            self.get_logger().error('NavigateToPose action server not available')
-            return False
-        goal = NavigateToPose.Goal()
-        pose.header.stamp = self.get_clock().now().to_msg()
-        goal.pose = pose
-
-        self.get_logger().info(f'Navigating to ({pose.pose.position.x:.2f}, {pose.pose.position.y:.2f})...')
-        fut = self.nav_client.send_goal_async(goal)
-        if not self._wait_future(fut, 5.0):
-            self.get_logger().error('Nav goal send timed out')
-            return False
-        gh = fut.result()
-        if gh is None or not gh.accepted:
-            self.get_logger().error('Nav goal rejected')
-            return False
-
-        res_fut = gh.get_result_async()
-        if not self._wait_future(res_fut, timeout):
-            self.get_logger().error('Navigation timed out - cancelling')
-            gh.cancel_goal_async()
-            return False
-
-        status = res_fut.result().status
-        if status == 4:
-            self.get_logger().info('Navigation succeeded.')
-            return True
-        self.get_logger().warn(f'Navigation ended with status={status}.')
-        return False
-
-    def _trigger_localize(self):
-        if self.localize_triggered:
-            return
-        if self.relocalize_cli.wait_for_service(timeout_sec=3.0):
-            self.relocalize_cli.call_async(Empty.Request())
-            self.localize_triggered = True
-            self.get_logger().info('AMCL global localization triggered.')
-
-    def _localize_blocking(self) -> bool:
-        self._trigger_localize()
-        self.get_logger().info('=== LOCALIZING: Spinning to converge ===')
-        self._last_cov_display_time = 0
-
-        start = time.time()
-        while time.time() - start < self.LOCALIZE_MAX_DURATION:
-            if self.amcl_converged:
-                self._stop()
-                self.get_logger().info('Localization complete!')
-                return True
-            t = Twist()
-            t.angular.z = self.LOCALIZE_SPIN_SPEED
-            self.cmd_vel_pub.publish(t)
-            time.sleep(0.1)
-        self._stop()
-        self.get_logger().warn('AMCL did not converge within timeout - proceeding anyway.')
-        return False
-
-    # ================================================================
-    # CUBE DISCOVERY
-    # ================================================================
-
-    def _discover_cube_blocking(self) -> bool:
-        target_id = self.CUBE_SEQUENCE[self.cube_index]
-        self.cube_pose_base = None
-        self.cube_detection_history = []
-        self.cube_detected = False
-        
-        self.get_logger().info(f'=== SEARCHING FOR CUBE {target_id} ===')
-        
-        if not self._tilt_head(self.HEAD_PITCH_CUBE, 'cube'):
-            self.get_logger().warn('Could not tilt head for cube search')
-
-        # Turn on the spot in one direction: within the timeout that is a little more
-        # than a full circle, so the cube passes the camera wherever it is.
-        start = time.time()
-        while time.time() - start < self.CUBE_SEARCH_TIMEOUT:
-            if self.cube_pose_base is not None:
-                self._stop()
-                self.get_logger().info(f'✓ Target cube {target_id} detected at: {self.cube_pose_base}')
-                return True
-            
-            t = Twist()
-            t.angular.z = 0.35
-            self.cmd_vel_pub.publish(t)
-            time.sleep(0.1)
-
-        self._stop()
-        self.get_logger().warn(f'✗ Cube {target_id} not found within {self.CUBE_SEARCH_TIMEOUT}s timeout.')
-        return False
-
-    def _stop(self):
-        self.cmd_vel_pub.publish(Twist())
-
-    # ================================================================
-    # STATE MACHINE
-    # ================================================================
-
-    def run(self):
-        self.get_logger().info('=== Task 3: Pick and Place - starting state machine ===')
-        self.state = 'INIT'
-
-        while rclpy.ok():
-            self.get_logger().info(f'--- STATE: {self.state} ---')
-
-            if self.state == 'INIT':
-                if not self._retry(lambda: self.move_arm(self.ARM_FOLD, 'Fold to safe position'), 'fold arm'):
-                    self.state = 'DONE'
-                    continue
-                self._tilt_head(self.HEAD_PITCH_NAV, 'nav')
-                if not self._load_saved_coordinates():
-                    self.get_logger().error('Failed to load saved coordinates. Aborting.')
-                    self.state = 'DONE'
-                    continue
-                self.state = 'LOCALIZE'
-
-            elif self.state == 'LOCALIZE':
-                self._localize_blocking()
-                self.state = 'GOTO_PICK'
-
-            elif self.state == 'GOTO_PICK':
-                self._tilt_head(self.HEAD_PITCH_NAV, 'nav')
-                if not self._retry(lambda: self._navigate_to(self.station_approach_poses[self.PICK_ID]),
-                                   'navigate to pick station'):
-                    self.state = 'DONE'
-                    continue
-                self.state = 'DISCOVER_CUBE'
-
-            elif self.state == 'DISCOVER_CUBE':
-                if not self._discover_cube_blocking():
-                    self.get_logger().error('Could not find target cube - aborting task.')
-                    self.state = 'DONE'
-                    continue
-                self.state = 'GRASP'
-
-            elif self.state == 'GRASP':
-                if not self._pick_cube():
-                    self.get_logger().error('Pick sequence failed - aborting task.')
-                    self.state = 'DONE'
-                    continue
-                self.state = 'GOTO_PLACE'
-
-            elif self.state == 'GOTO_PLACE':
-                self._tilt_head(self.HEAD_PITCH_NAV, 'nav')
-                if not self._retry(lambda: self._navigate_to(self.station_approach_poses[self.PLACE_ID]),
-                                   'navigate to place station'):
-                    self.state = 'DONE'
-                    continue
-                self.state = 'PLACE'
-
-            elif self.state == 'PLACE':
-                if not self._place_cube():
-                    self.get_logger().error('Place sequence failed - aborting task.')
-                    self.state = 'DONE'
-                    continue
-
-                self.cube_index += 1
-                if self.cube_index >= len(self.CUBE_SEQUENCE):
-                    self.state = 'DONE'
-                    self.get_logger().info('✓ All cubes placed successfully!')
-                else:
-                    self.get_logger().info(f'--- Moving to next cube: {self.CUBE_SEQUENCE[self.cube_index]} ---')
-                    self.state = 'GOTO_PICK'
-
-            elif self.state == 'DONE':
-                self.get_logger().info('========================================')
-                if self.cube_index == len(self.CUBE_SEQUENCE):
-                    self.get_logger().info('TASK 3 COMPLETE.')
-                else:
-                    self.get_logger().error(
-                        f'TASK 3 ABORTED: {self.cube_index} of {len(self.CUBE_SEQUENCE)} '
-                        f'cubes placed.')
-                self.get_logger().info('========================================')
-                return
-
-            else:
-                self.get_logger().error(f'Unknown state: {self.state}')
-                return
 
 
 def main():
@@ -760,8 +532,7 @@ def main():
 
     executor = MultiThreadedExecutor(num_threads=6)
     executor.add_node(node)
-    spin_thread = threading.Thread(target=executor.spin, daemon=True)
-    spin_thread.start()
+    threading.Thread(target=executor.spin, daemon=True).start()
 
     time.sleep(1.0)
 

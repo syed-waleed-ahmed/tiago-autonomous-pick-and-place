@@ -61,7 +61,7 @@ def test_a_run_that_was_aborted_is_not_reported_as_complete(robot):
 
 
 def test_a_link_that_gazebo_refuses_is_not_reported_as_attached(robot):
-    robot.attach_cli.response = Message(success=False, message='Failed to find model')
+    robot.service_clients['/ATTACHLINK'].response = Message(success=False, message='Failed to find model')
     robot.run()
     assert 'Cube 63 attached.' not in robot.log
     assert any('Failed to find model' in line for line in robot.log)

@@ -114,6 +114,7 @@ class Node:
     def __init__(self, name):
         self.now = 0.0
         self.action_clients = {}
+        self.service_clients = {}
         self.service_calls = []
         self.velocity_commands = []
         self.log = []
@@ -127,7 +128,8 @@ class Node:
         pass
 
     def create_client(self, service_type, name, **options):
-        return ServiceClient(self, name)
+        self.service_clients[name] = ServiceClient(self, name)
+        return self.service_clients[name]
 
     def create_timer(self, period, callback):
         return types.SimpleNamespace(cancel=lambda: None)
@@ -205,7 +207,7 @@ def _install(name, **content):
 
 def load_script(name):
     """The module ``tiago_exam/scripts/<name>.py``, imported with the stand-ins."""
-    action = types.SimpleNamespace(Goal=Message)
+    action = types.SimpleNamespace(Goal=Message, Result=Message(SUCCESSFUL=0))
     service = types.SimpleNamespace(Request=Message)
     identity = Message(transform=Message(translation=Message(), rotation=Message(w=1.0)))
 
@@ -223,6 +225,7 @@ def load_script(name):
     _install('tf2_ros', TransformListener=lambda *args: None, Buffer=lambda: (
         types.SimpleNamespace(lookup_transform=lambda *args, **options: identity)))
     for module, content in {
+        'action_msgs.msg': {'GoalStatus': Message(STATUS_SUCCEEDED=4)},
         'aruco_msgs.msg': {'MarkerArray': Message},
         'control_msgs.action': {'FollowJointTrajectory': action},
         'geometry_msgs.msg': {'PoseStamped': Message, 'PoseWithCovarianceStamped': Message,
