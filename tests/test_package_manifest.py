@@ -12,7 +12,7 @@ PACKAGE_OF = {'PyKDL': 'python_orocos_kdl', 'numpy': 'python3-numpy', 'yaml': 'p
 
 
 def packages_used(tree):
-    """Names in package lookups, in Node(package=...), in 'ros2 run' and in imports."""
+    """Names in package lookups, Node(package=...), 'ros2 run', lists of packages and imports."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             if getattr(node.func, 'id', None) in LOOKUPS:
@@ -20,6 +20,8 @@ def packages_used(tree):
             for keyword in node.keywords:
                 if keyword.arg == 'package':
                     yield keyword.value.value
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'packages':
+            yield from ast.literal_eval(node.value)
         elif isinstance(node, ast.List):
             words = [getattr(item, 'value', None) for item in node.elts[:3]]
             if words[:2] in (['ros2', 'run'], ['ros2', 'launch']):
