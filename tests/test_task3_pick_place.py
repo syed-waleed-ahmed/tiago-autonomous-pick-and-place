@@ -51,3 +51,10 @@ def test_a_cube_that_is_not_there_ends_the_search_with_the_robot_at_rest(robot):
     assert [service for service, _ in robot.service_calls] == ['/reinitialize_global_localization']
     _, last_command = robot.velocity_commands[-1]
     assert last_command.angular.z == 0.0
+
+
+def test_a_run_that_was_aborted_is_not_reported_as_complete(robot):
+    robot.cubes_in_view = [63]
+    robot.run()
+    assert 'TASK 3 COMPLETE.' not in robot.log
+    assert 'TASK 3 ABORTED: 1 of 2 cubes placed.' in robot.log

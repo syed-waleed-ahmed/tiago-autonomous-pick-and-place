@@ -738,7 +738,12 @@ class TaskThreePickPlace(Node):
 
             elif self.state == 'DONE':
                 self.get_logger().info('========================================')
-                self.get_logger().info('TASK 3 COMPLETE.')
+                if self.cube_index == len(self.CUBE_SEQUENCE):
+                    self.get_logger().info('TASK 3 COMPLETE.')
+                else:
+                    self.get_logger().error(
+                        f'TASK 3 ABORTED: {self.cube_index} of {len(self.CUBE_SEQUENCE)} '
+                        f'cubes placed.')
                 self.get_logger().info('========================================')
                 return
 
