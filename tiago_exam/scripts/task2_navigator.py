@@ -561,21 +561,21 @@ class ArucoNavigator(Node):
                 self.spin_started_at = self.get_clock().now()
                 return
 
-            # At waypoint – start left scan (45°)
+            # At waypoint – start the scan to the left
             self._scan_phase = 1
             self._scan_start_time = self.get_clock().now()
-            self.get_logger().info('Scanning: 45 degrees left')
+            self.get_logger().info('Scanning: 23 degrees left')
             self._scan_head(0.4, self._pitch_search(), 'scan_left')
             return
 
         elif self._scan_phase == 1:
-            # Left scan done – wait, then move to right scan (90°)
+            # Left scan done – wait, then move to the right
             elapsed = (self.get_clock().now() - self._scan_start_time).nanoseconds * 1e-9
             if elapsed < 1.5:
                 return
             self._scan_phase = 2
             self._scan_start_time = self.get_clock().now()
-            self.get_logger().info('Scanning: 90 degrees right')
+            self.get_logger().info('Scanning: 46 degrees right')
             self._scan_head(-0.8, self._pitch_search(), 'scan_right')
             return
 

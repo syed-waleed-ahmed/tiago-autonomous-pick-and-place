@@ -1,5 +1,7 @@
 """The search of Task 2, driven with a simulated clock. See ros_stand_ins.py."""
 
+import math
+
 import pytest
 from ros_stand_ins import Message, load_script
 
@@ -54,3 +56,12 @@ def test_a_place_marker_seen_first_is_not_searched_for_again(navigator):
         run(navigator, 0.5)
         states.append(navigator.state)
     assert list(dict.fromkeys(states)) == ['GOTO_PICK', 'DISCOVER_PLACE', 'GOTO_PLACE']
+
+
+def test_the_log_gives_the_angle_that_the_head_turns(navigator):
+    run(navigator, 60)
+    head_goals = navigator.action_clients['head_controller/follow_joint_trajectory'].goals
+    pans = [goal.trajectory.points[0].positions[0] for _, goal in head_goals]
+    logged = [line for line in navigator.log if line.startswith('Scanning')]
+    assert logged == [f'Scanning: {abs(math.degrees(pan)):.0f} degrees {side}'
+                      for pan, side in zip(filter(None, pans), ('left', 'right'))]

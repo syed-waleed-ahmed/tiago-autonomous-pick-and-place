@@ -197,10 +197,6 @@ with **active head scanning**, in three phases per viewpoint:
 The robot then navigates to the next sampled viewpoint and repeats. When the patrol list
 is exhausted it is resampled, so the search never terminates for lack of targets.
 
-> **Note.** The log strings for phases 1 and 2 read `Scanning: 45 degrees left` and
-> `Scanning: 90 degrees right`, but the commanded pan values are 0.4 rad (≈ 23°) and
-> −0.8 rad (≈ −46°). The messages are mislabelled; the behaviour is as tabulated above.
-
 ### 4.3 Detection filtering
 
 A raw ArUco stream contains false positives, especially at grazing angles. A detection is
