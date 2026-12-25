@@ -313,8 +313,9 @@ class TaskThreePickPlace(Node):
         if not self._wait_future(fut, 5.0):
             self.get_logger().warn(f'Attach call timed out for cube {cube_id}.')
             return False
-        if fut.result() is None:
-            self.get_logger().warn(f'Attach call returned no result for cube {cube_id}.')
+        if not fut.result().success:
+            self.get_logger().warn(
+                f'Attach call refused for cube {cube_id}: {fut.result().message}')
             return False
         self.get_logger().info(f'Cube {cube_id} attached.')
         return True
@@ -334,8 +335,9 @@ class TaskThreePickPlace(Node):
         if not self._wait_future(fut, 5.0):
             self.get_logger().warn(f'Detach call timed out for cube {cube_id}.')
             return False
-        if fut.result() is None:
-            self.get_logger().warn(f'Detach call returned no result for cube {cube_id}.')
+        if not fut.result().success:
+            self.get_logger().warn(
+                f'Detach call refused for cube {cube_id}: {fut.result().message}')
             return False
         self.get_logger().info(f'Cube {cube_id} detached.')
         return True
