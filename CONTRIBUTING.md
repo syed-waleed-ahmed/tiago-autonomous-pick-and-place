@@ -15,9 +15,7 @@ By participating, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md
 - Small fixes to the task nodes or launch files that keep the behaviour described in
   the README.
 
-Please do not add the course assignment, lecture material or the `group26` world
-file: they belong to the course instructor and are not redistributed here (see
-[Academic integrity](README.md#academic-integrity)).
+Please add only files that you may publish under the licence of this repository.
 
 ## Development setup
 
@@ -45,8 +43,8 @@ see [Map and station poses](README.md#map-and-station-poses).
 
 ## Checks
 
-CI runs static checks and a few tests; nothing is simulated in Gazebo. Before opening a
-pull request, run the same checks from the repository root:
+CI compiles the sources and runs the tests; nothing is simulated in Gazebo. Before opening
+a pull request, run the same checks from the repository root:
 
 ```bash
 python -m pip install pytest numpy pyyaml
@@ -54,13 +52,10 @@ python -m compileall -q tiago_exam/scripts tiago_exam/launch
 python -m pytest tests
 ```
 
-The tests need no ROS installation. They run the search of Task 2 with a simulated clock
-and small stand-ins for the ROS packages ([`tests/ros_stand_ins.py`](tests/ros_stand_ins.py)),
-and check that `package.xml` declares every ROS package that the code uses.
-
-CI also loads every YAML file under `tiago_exam/config/` and `maps/` with PyYAML and
-checks that `maps/map.yaml` points to an existing image; both scripts are in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+The tests need no ROS installation. They run the nodes of Tasks 2 and 3 with a simulated
+clock and small stand-ins for the ROS packages
+([`tests/ros_stand_ins.py`](tests/ros_stand_ins.py)), and check that `package.xml` declares
+every ROS package that the code uses and that the files in `maps/` are complete.
 
 A change to a node or a launch file should also be run end to end in simulation.
 Say in the pull request which task you ran, in which world, and how it ended.
@@ -71,7 +66,8 @@ Say in the pull request which task you ran, in which world, and how it ended.
   markers.
 - Standard ROS mechanisms only (topics, actions and services); no ROS topics or
   services driven through shell subprocesses inside a node.
-- Each task stays a single launch file.
+- Each task starts with a single launch file. What Tasks 2 and 3 share is in
+  `navigation.launch.py`.
 - A file taken from another project keeps its licence and gets an entry in
   [`NOTICE`](NOTICE).
 - Contributions are accepted under the Apache License 2.0, like the rest of the
