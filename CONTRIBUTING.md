@@ -45,13 +45,18 @@ see [Map and station poses](README.md#map-and-station-poses).
 
 ## Checks
 
-CI runs static checks only; nothing is simulated in CI. Before opening a pull
-request, run the same checks from the repository root:
+CI runs static checks and a few tests; nothing is simulated in Gazebo. Before opening a
+pull request, run the same checks from the repository root:
 
 ```bash
+python -m pip install pytest numpy pyyaml
 python -m compileall -q tiago_exam/scripts tiago_exam/launch
-python -c "import xml.etree.ElementTree as ET; ET.parse('tiago_exam/package.xml'); print('package.xml OK')"
+python -m pytest tests
 ```
+
+The tests need no ROS installation. They run the search of Task 2 with a simulated clock
+and small stand-ins for the ROS packages ([`tests/ros_stand_ins.py`](tests/ros_stand_ins.py)),
+and check that `package.xml` declares every ROS package that the code uses.
 
 CI also loads every YAML file under `tiago_exam/config/` and `maps/` with PyYAML and
 checks that `maps/map.yaml` points to an existing image; both scripts are in
